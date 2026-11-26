@@ -605,6 +605,33 @@ export async function signupUser(payload: any) {
   return data;
 }
 
+export interface PartnerSignupPayload {
+  business_name: string;
+  email: string;
+  password: string;
+  partner_type: string;
+  contact_phone?: string;
+  description?: string;
+  address?: string;
+  city?: string;
+  state?: string;
+  postal_code?: string;
+  photos?: string[];
+}
+
+export async function partnerSignup(payload: PartnerSignupPayload) {
+  const res = await fetch(`${API_BASE_URL}/auth/partner/signup`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(data, "Partner registration failed"));
+  }
+  return data;
+}
+
 export async function requestPasswordReset(email: string) {
   return fetch(`${API_BASE_URL}/auth/password-reset/request`, {
     method: "POST",

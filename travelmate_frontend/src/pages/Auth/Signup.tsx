@@ -1,10 +1,11 @@
 import { useState, useContext } from "react";
+import { Link } from "react-router-dom";
 import { AuthContext } from "@/hooks/AuthContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Card } from "@/components/ui/card";
-import { User, Mail, Lock, UserPlus, AlertCircle } from "lucide-react";
+import { User, Mail, Lock, UserPlus, AlertCircle, ArrowLeft } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { signupUser } from "@/lib/api";
 
@@ -29,6 +30,16 @@ const Signup = () => {
   const handleSignup = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (loading) return;
+
+    // Client-side validation
+    if (form.username.trim().length < 3) {
+      setError("Username must be at least 3 characters.");
+      return;
+    }
+    if (form.password.length < 6) {
+      setError("Password must be at least 6 characters.");
+      return;
+    }
 
     setLoading(true);
     setError("");
@@ -59,7 +70,13 @@ const Signup = () => {
         return;
       }
 
-      login(token, refreshToken);
+      login(token, refreshToken, data.role, data.email, data.username);
+
+      toast({
+        title: "Account created!",
+        description: "Welcome to TravelMate!",
+      });
+
       window.location.href = "/";
     } catch (err: any) {
       const message =
@@ -80,6 +97,15 @@ const Signup = () => {
   return (
     <div className="min-h-screen flex items-center justify-center px-6 py-24">
       <Card className="w-full max-w-md p-8 bg-card/95 backdrop-blur-md border border-white/20 shadow-xl animate-fade-up">
+        {/* Back to role selection */}
+        <Link
+          to="/signup"
+          className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-primary transition-colors mb-5"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          Back to role selection
+        </Link>
+
         <div className="flex flex-col items-center mb-6">
           <div className="h-12 w-12 rounded-full bg-primary/15 flex items-center justify-center mb-3">
             <UserPlus
@@ -125,6 +151,7 @@ const Signup = () => {
                 onChange={handleChange}
                 className="pl-9"
                 required
+                minLength={3}
               />
             </div>
           </div>
@@ -156,11 +183,12 @@ const Signup = () => {
                 name="password"
                 type="password"
                 autoComplete="new-password"
-                placeholder="Enter your password"
+                placeholder="Min. 6 characters"
                 value={form.password}
                 onChange={handleChange}
                 className="pl-9"
                 required
+                minLength={6}
               />
             </div>
           </div>
@@ -175,15 +203,26 @@ const Signup = () => {
           </Button>
         </form>
 
-        <p className="text-center mt-5 text-sm text-muted-foreground">
-          Already have an account?{" "}
-          <a
-            href="/login"
-            className="underline hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
-          >
-            Sign in
-          </a>
-        </p>
+        <div className="mt-6 pt-5 border-t border-white/10 space-y-2.5 text-center text-xs text-muted-foreground">
+          <p>
+            Already have an account?{" "}
+            <Link
+              to="/login"
+              className="font-medium text-foreground underline hover:text-primary transition-colors"
+            >
+              Sign in
+            </Link>
+          </p>
+          <p>
+            Want to register as a business partner?{" "}
+            <Link
+              to="/signup/partner"
+              className="text-primary underline hover:opacity-80 transition-opacity"
+            >
+              Partner registration
+            </Link>
+          </p>
+        </div>
       </Card>
     </div>
   );

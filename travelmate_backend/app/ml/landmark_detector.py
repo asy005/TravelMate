@@ -1,7 +1,6 @@
 # app/ml/landmark_detector.py
-import torch
-from PIL import Image
-from transformers import CLIPProcessor, CLIPModel
+# Heavyweight ML dependencies (torch, PIL, transformers) are imported lazily
+# inside _load_clip() and detect_landmark() so app startup and tests stay fast.
 
 # Load once (cached)
 _model = None
@@ -10,6 +9,7 @@ _processor = None
 def _load_clip():
     global _model, _processor
     if _model is None:
+        from transformers import CLIPProcessor, CLIPModel
         _model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
         _processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
     return _model, _processor
@@ -97,6 +97,9 @@ LANDMARKS = [
 
 
 def detect_landmark(image_path: str):
+    import torch
+    from PIL import Image
+
     model, proc = _load_clip()
 
     image = Image.open(image_path).convert("RGB")

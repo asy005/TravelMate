@@ -3,9 +3,24 @@ import logging
 import sys
 from typing import Dict, List, Optional
 
-import joblib
-import numpy as np
-import pandas as pd
+# Lazy-loaded heavyweight ML dependencies (imported on first use so app.main
+# imports quickly during tests and lightweight endpoints).
+joblib = None
+np = None
+pd = None
+
+
+def _ensure_ml_libs():
+    global joblib, np, pd
+    if joblib is None:
+        import joblib as _joblib
+        joblib = _joblib
+    if np is None:
+        import numpy as _np
+        np = _np
+    if pd is None:
+        import pandas as _pd
+        pd = _pd
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +57,7 @@ def validate_ml_artifacts() -> bool:
     Logs actionable error messages so operators can fix the deployment.
     """
     global _cached_model
+    _ensure_ml_libs()
     ok = True
 
     if not MODEL_PATH.is_file():
@@ -97,25 +113,39 @@ def validate_ml_artifacts() -> bool:
     return ok
 
 
-# Run validation at import time so errors surface during startup
-_artifacts_valid = validate_ml_artifacts()
+# Run validation at import time so errors surface during startup.
+# Skip during tests to avoid loading sklearn/scipy (adds ~13s).
+import os as _os
+if _os.getenv("TESTING", "").lower() in ("1", "true", "yes"):
+    _artifacts_valid = False
+else:
+    _artifacts_valid = validate_ml_artifacts()
 
 class MLEngine:
     def __init__(self):
         self.model = None
         self.destinations = None
         self._feature_names = None
+        self._budget_values = None
 
         ml_path = str(ML_DIR)
         if ml_path not in sys.path:
             sys.path.insert(0, ml_path)
 
-        from recommendation_features import BUDGET_VALUES
+    @property
+    def budget_values(self):
+        if self._budget_values is None:
+            from recommendation_features import BUDGET_VALUES
+            self._budget_values = BUDGET_VALUES
+        return self._budget_values
 
-        self.budget_values = BUDGET_VALUES
+    @budget_values.setter
+    def budget_values(self, value):
+        self._budget_values = value
 
     def _load_artifacts(self):
         global _cached_model, _cached_destinations, _cached_feature_names
+        _ensure_ml_libs()
         if self.model is not None and self.destinations is not None:
             return
 
@@ -191,6 +221,7 @@ class MLEngine:
 
     @staticmethod
     def _parse_season_range(value):
+        _ensure_ml_libs()
         if pd.isna(value):
             return set()
 
@@ -233,6 +264,7 @@ class MLEngine:
 
     @staticmethod
     def _destination_budget_level(value):
+        _ensure_ml_libs()
         if pd.isna(value):
             return np.nan
         if value <= 15000:
@@ -242,6 +274,7 @@ class MLEngine:
         return 3
 
     def _build_features(self, user_profile):
+        _ensure_ml_libs()
         df = self.destinations.copy()
 
         required_destination_columns = {
@@ -366,6 +399,7 @@ class MLEngine:
 
         if user_profile["budget"] not in self.budget_values:
             raise ValueError("budget must be Low, Medium, or High.")
+        _ensure_ml_libs()
         self._load_artifacts()
         if callable(getattr(self, "build_features", None)):
             enriched, features = self.build_features(

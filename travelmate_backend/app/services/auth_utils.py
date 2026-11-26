@@ -29,11 +29,20 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 # PASSWORD HASHING
 # --------------------------
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password[:72])
+    if not password:
+        raise ValueError("Password cannot be empty")
+    if len(password.encode("utf-8")) > 72:
+        raise ValueError("Password cannot exceed 72 bytes")
+    return pwd_context.hash(password)
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+    if not plain or not hashed:
+        return False
+    try:
+        return pwd_context.verify(plain, hashed)
+    except Exception:
+        return False
 
 
 # --------------------------

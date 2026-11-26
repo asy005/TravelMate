@@ -3,10 +3,12 @@ from collections import Counter
 from typing import Dict, Optional
 from dotenv import load_dotenv
 
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEmbeddings
+# Lazy-loaded heavyweight RAG dependencies (imported on first use so app.main
+# imports quickly during tests and lightweight endpoints).
+PyPDFLoader = None
+RecursiveCharacterTextSplitter = None
+FAISS = None
+HuggingFaceEmbeddings = None
 
 load_dotenv()
 
@@ -22,6 +24,10 @@ vector_store = None
 
 
 def get_embeddings():
+    global HuggingFaceEmbeddings
+    if HuggingFaceEmbeddings is None:
+        from langchain_huggingface import HuggingFaceEmbeddings as _HFEmbeddings
+        HuggingFaceEmbeddings = _HFEmbeddings
     try:
         return HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2",
@@ -98,10 +104,14 @@ def _save_index(vs) -> None:
 
 def _load_index():
     """Load a persisted FAISS index. Returns the vector store or None."""
+    global FAISS
     faiss_file = os.path.join(FAISS_INDEX_DIR, "index.faiss")
     if not os.path.isfile(faiss_file):
         return None
     try:
+        if FAISS is None:
+            from langchain_community.vectorstores import FAISS as _FAISS
+            FAISS = _FAISS
         embeddings = get_embeddings()
         vs = FAISS.load_local(
             FAISS_INDEX_DIR,
@@ -144,6 +154,17 @@ def init_vector_store(force_rebuild: bool = False):
         logger.info("[RAG] Forced rebuild requested.")
 
     # -- Build from PDFs --
+    global PyPDFLoader, RecursiveCharacterTextSplitter, FAISS
+    if RecursiveCharacterTextSplitter is None:
+        from langchain_text_splitters import RecursiveCharacterTextSplitter as _Splitter
+        RecursiveCharacterTextSplitter = _Splitter
+    if PyPDFLoader is None:
+        from langchain_community.document_loaders import PyPDFLoader as _PyPDFLoader
+        PyPDFLoader = _PyPDFLoader
+    if FAISS is None:
+        from langchain_community.vectorstores import FAISS as _FAISS
+        FAISS = _FAISS
+
     t0 = time.time()
     docs = []
 
@@ -314,5 +335,7 @@ def query_knowledge_base(query: str, top_k: int = 4, destination_name: Optional[
 
 def ensure_initialized():
     global vector_store
+    if os.getenv("TESTING", "").lower() in ("1", "true", "yes"):
+        return
     if vector_store is None:
         init_vector_store()

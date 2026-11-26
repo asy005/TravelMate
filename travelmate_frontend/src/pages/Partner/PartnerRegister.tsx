@@ -40,7 +40,7 @@ interface PhotoPreview {
 const PartnerRegister = () => {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const { token: contextToken } = useContext(AuthContext);
+  const { token: contextToken, login, updateRole } = useContext(AuthContext);
   const token = contextToken || localStorage.getItem("travelmate_token");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -169,7 +169,7 @@ const PartnerRegister = () => {
       }
 
       // 2. Submit partner registration
-      await registerPartner({
+      const registered = await registerPartner({
         business_name: form.business_name.trim(),
         partner_type: form.partner_type,
         contact_email: form.contact_email.trim() || undefined,
@@ -182,7 +182,17 @@ const PartnerRegister = () => {
         photos: uploadedUrls,
       });
 
-      localStorage.setItem("travelmate_role", "partner");
+      if (registered?.token) {
+        login(
+          registered.token,
+          localStorage.getItem("travelmate_refresh_token") || undefined,
+          "partner",
+          localStorage.getItem("travelmate_email") || undefined,
+          localStorage.getItem("travelmate_username") || undefined
+        );
+      } else {
+        updateRole("partner");
+      }
       toast({
         title: "Registration successful!",
         description: "Welcome to the TravelMate Partner Portal.",

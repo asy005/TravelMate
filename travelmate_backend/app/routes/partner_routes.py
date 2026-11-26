@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.partner import Partner, PARTNER_TYPES
 from app.schemas.partner_schema import PartnerRegisterIn, PartnerOut, ListingIn, BookingStatusUpdateIn
-from app.services.auth_utils import get_current_user
+from app.services.auth_utils import get_current_user, create_token
 from app.services import listing_service
 from app.services.partner_service import (
     get_partner_bookings,
@@ -129,7 +129,10 @@ def register_partner(
 
     db.commit()
     db.refresh(partner)
-    return partner
+    new_token = create_token({"user_id": user.id, "role": user.role})
+    partner_out = PartnerOut.model_validate(partner)
+    partner_out.token = new_token
+    return partner_out
 
 
 @router.get("/me", response_model=PartnerOut)

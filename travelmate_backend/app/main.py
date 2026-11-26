@@ -44,19 +44,24 @@ app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-try:
-    Base.metadata.create_all(bind=engine)
-except Exception as exc:
-    print(f"[DB] Notice: Could not connect to database on import ({exc}). Live DB required for runtime operations.")
+if os.getenv("TESTING", "").lower() not in ("1", "true", "yes"):
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception as exc:
+        print(f"[DB] Notice: Could not connect to database on import ({exc}). Live DB required for runtime operations.")
 
 
 @app.on_event("startup")
 def startup_event():
+    if os.getenv("TESTING", "").lower() in ("1", "true", "yes"):
+        print("[TEST] Skipping vector store initialization in test mode.")
+        return
     print("Initializing private knowledge base...")
     init_vector_store()
     print("Knowledge base loaded successfully.")

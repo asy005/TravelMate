@@ -229,7 +229,7 @@ const Login = ({ isPartner: propIsPartner }: LoginProps) => {
               <p>
                 New partner?{" "}
                 <Link
-                  to="/partner/register"
+                  to="/signup/partner"
                   className="font-medium text-foreground underline hover:text-primary transition-colors"
                 >
                   Register your business

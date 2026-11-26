@@ -32,6 +32,40 @@ class PartnerRegisterIn(BaseModel):
         return s
 
 
+class PartnerSignupIn(BaseModel):
+    """Direct registration schema for prospective travel partners."""
+    business_name: str
+    email: CompatibleEmail  # Business email used for partner account login
+    password: str
+    partner_type: str  # hotel | homestay | resort | travel_agency | tour_operator | local_guide
+    contact_phone: Optional[str] = None
+    description: Optional[str] = None
+    address: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    postal_code: Optional[str] = None
+    photos: Optional[List[str]] = None
+
+    @field_validator("business_name")
+    @classmethod
+    def validate_business_name(cls, v: str) -> str:
+        s = v.strip() if isinstance(v, str) else ""
+        if len(s) < 2:
+            raise ValueError("Business name must be at least 2 characters")
+        if len(s) > 256:
+            raise ValueError("Business name cannot exceed 256 characters")
+        return s
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if not v or len(v.strip()) < 6:
+            raise ValueError("Password must be at least 6 characters")
+        if len(v.encode("utf-8")) > 72:
+            raise ValueError("Password cannot exceed 72 bytes")
+        return v
+
+
 class PartnerOut(BaseModel):
     id: int
     business_name: str
@@ -45,6 +79,7 @@ class PartnerOut(BaseModel):
     postal_code: Optional[str] = None
     photos: Optional[List[str]] = None
     status: str
+    token: Optional[str] = None
 
     class Config:
         from_attributes = True

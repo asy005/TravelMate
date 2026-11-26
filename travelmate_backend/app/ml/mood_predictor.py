@@ -1,6 +1,4 @@
 import os
-from sentence_transformers import SentenceTransformer
-import joblib
 from typing import Dict
 
 BASE = os.path.dirname(__file__)
@@ -13,8 +11,10 @@ _clf = None
 def _load():
     global _embed_model, _clf
     if _embed_model is None:
+        from sentence_transformers import SentenceTransformer
         _embed_model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
     if _clf is None:
+        import joblib
         _clf = joblib.load(CLF_PATH)
     return _embed_model, _clf
 
