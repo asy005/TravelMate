@@ -1,3 +1,327 @@
+import csv
+import math
+import os
+import re
+import statistics
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+_DATASET_COORDS_CACHE: Optional[Dict[str, object]] = None
+_ATTRACTIONS_CACHE: Optional[List[Dict[str, object]]] = None
+_OPENTRIPMAP_AUTH_FAILED = False
+_GEOCODE_CACHE: Dict[Tuple[str, str, str], Optional[Tuple[float, float]]] = {}
+
+_CITY_ALIASES = {
+    "pondicherry": "puducherry",
+    "puducherry": "pondicherry",
+    "bangalore": "bengaluru",
+    "bengaluru": "bangalore",
+    "mysore": "mysuru",
+    "mysuru": "mysore",
+    "cochin": "kochi",
+    "kochi": "cochin",
+    "trivandrum": "thiruvananthapuram",
+    "thiruvananthapuram": "trivandrum",
+    "bombay": "mumbai",
+    "madras": "chennai",
+    "calcutta": "kolkata",
+    "banaras": "varanasi",
+    "benares": "varanasi",
+}
+
+
+def _norm_place(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", str(text).strip().lower()).strip()
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = min(1.0, max(0.0, math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2))
+    return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def _find_datasets_dir() -> Optional[Path]:
+    candidates = [
+        Path(__file__).resolve().parents[3] / "datasets",
+        Path(os.getcwd()) / "datasets",
+        Path(os.getcwd()).parent / "datasets",
+    ]
+    for d in candidates:
+        if d.exists() and d.is_dir():
+            return d
+    return None
+
+
+def _valid_lat_lon(lat: object, lon: object) -> Optional[Tuple[float, float]]:
+    try:
+        lf, lof = float(lat), float(lon)
+        if not (-90.0 <= lf <= 90.0 and -180.0 <= lof <= 180.0):
+            return None
+        if lf == 0.0 and lof == 0.0:
+            return None
+        return (lf, lof)
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_dataset_coords() -> Dict[str, object]:
+    global _DATASET_COORDS_CACHE, _ATTRACTIONS_CACHE
+    if _DATASET_COORDS_CACHE is not None:
+        return _DATASET_COORDS_CACHE
+
+    by_dest_id: Dict[str, List[Tuple[float, float]]] = {}
+    by_city_state: Dict[Tuple[str, str], List[Tuple[float, float]]] = {}
+    by_city: Dict[str, List[Tuple[float, float]]] = {}
+    attractions: List[Dict[str, object]] = []
+
+    datasets_dir = _find_datasets_dir()
+    if datasets_dir:
+        hotels_csv = datasets_dir / "hotels.csv"
+        if hotels_csv.is_file():
+            try:
+                with open(hotels_csv, mode="r", encoding="utf-8-sig") as f:
+                    for row in csv.DictReader(f):
+                        coord = _valid_lat_lon(row.get("latitude"), row.get("longitude"))
+                        if not coord:
+                            continue
+                        did = (row.get("destination_id") or "").strip().upper()
+                        city = _norm_place(row.get("city_hotel"))
+                        state = _norm_place(row.get("state_hotel"))
+                        if did:
+                            by_dest_id.setdefault(did, []).append(coord)
+                        if city and state:
+                            by_city_state.setdefault((city, state), []).append(coord)
+                        if city:
+                            by_city.setdefault(city, []).append(coord)
+            except Exception as exc:
+                print(f"[GeoLookup] Notice: failed reading hotels.csv: {exc}")
+
+        attr_csv = datasets_dir / "attractions.csv"
+        if attr_csv.is_file():
+            raw_rows: List[Dict[str, object]] = []
+            try:
+                with open(attr_csv, mode="r", encoding="utf-8-sig") as f:
+                    for row in csv.DictReader(f):
+                        coord = _valid_lat_lon(row.get("latitude"), row.get("longitude"))
+                        name = (row.get("attraction_name") or "").strip()
+                        if not name or not coord:
+                            continue
+                        did = (row.get("destination_id") or "").strip().upper()
+                        city = _norm_place(row.get("city"))
+                        state = _norm_place(row.get("state"))
+                        raw_rows.append({
+                            "name": name,
+                            "destination_id": did,
+                            "city": city,
+                            "city_raw": (row.get("city") or "").strip(),
+                            "state": state,
+                            "category": (row.get("category") or "").strip(),
+                            "rating": float(row.get("rating") or 0.0) if str(row.get("rating") or "").strip() else 0.0,
+                            "lat": coord[0],
+                            "lon": coord[1],
+                        })
+                        if did:
+                            by_dest_id.setdefault(did, []).append(coord)
+                        if city and state:
+                            by_city_state.setdefault((city, state), []).append(coord)
+                        if city:
+                            by_city.setdefault(city, []).append(coord)
+            except Exception as exc:
+                print(f"[GeoLookup] Notice: failed reading attractions.csv: {exc}")
+
+            # Keep only non-outlier attraction coordinates (> 60 km from city median rejected)
+            for item in raw_rows:
+                city_key = str(item["city"])
+                pts = by_city.get(city_key, [])
+                if len(pts) >= 3:
+                    med_lat = statistics.median(p[0] for p in pts)
+                    med_lon = statistics.median(p[1] for p in pts)
+                    if _haversine_km(float(item["lat"]), float(item["lon"]), med_lat, med_lon) > 60.0:
+                        continue
+                attractions.append(item)
+
+    def _median_coord(points: List[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
+        if not points:
+            return None
+        med_lat = statistics.median(p[0] for p in points)
+        med_lon = statistics.median(p[1] for p in points)
+        inliers = [p for p in points if _haversine_km(p[0], p[1], med_lat, med_lon) <= 80.0]
+        use_pts = inliers or points
+        return (
+            round(statistics.median(p[0] for p in use_pts), 6),
+            round(statistics.median(p[1] for p in use_pts), 6),
+        )
+
+    _ATTRACTIONS_CACHE = attractions
+    _DATASET_COORDS_CACHE = {
+        "by_dest_id": {k: _median_coord(v) for k, v in by_dest_id.items()},
+        "by_city_state": {k: _median_coord(v) for k, v in by_city_state.items()},
+        "by_city": {k: _median_coord(v) for k, v in by_city.items()},
+    }
+    return _DATASET_COORDS_CACHE
+
+
+def _states_match(expected_state: str, candidate_admin1: str) -> bool:
+    e = _norm_place(expected_state)
+    c = _norm_place(candidate_admin1)
+    if not e:
+        return True
+    if not c:
+        return False
+    return e == c or e in c or c in e
+
+
+def _names_match(expected_name: str, candidate_name: str) -> bool:
+    e = _norm_place(expected_name)
+    c = _norm_place(candidate_name)
+    if not e or not c:
+        return False
+    if e == c:
+        return True
+    alias = _CITY_ALIASES.get(e)
+    return bool(alias and c == alias)
+
+
+def geocode_open_meteo(
+    name: str,
+    state: Optional[str] = None,
+    country: Optional[str] = "India",
+) -> Optional[Tuple[float, float]]:
+    """
+    Resolve coordinates via free Open-Meteo Geocoding API with strict
+    name, state (admin1), and country validation. Returns None if ambiguous
+    or unverified.
+    """
+    if not name or not name.strip():
+        return None
+    if os.getenv("TESTING", "").lower() in ("1", "true", "yes"):
+        return None
+
+    cache_key = (_norm_place(name), _norm_place(state), _norm_place(country or "India"))
+    if cache_key in _GEOCODE_CACHE:
+        return _GEOCODE_CACHE[cache_key]
+
+    import requests
+
+    expected_country = _norm_place(country or "India")
+    try:
+        resp = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": name.strip(), "count": 10, "language": "en", "format": "json"},
+            timeout=5,
+        )
+        resp.raise_for_status()
+        results = (resp.json() or {}).get("results") or []
+    except Exception as exc:
+        print(f"[GeoLookup] Open-Meteo geocoding failed for '{name}': {exc}")
+        return None
+
+    for item in results:
+        cand_name = item.get("name") or ""
+        cand_admin1 = item.get("admin1") or ""
+        cand_country = _norm_place(item.get("country") or "")
+        cand_cc = (item.get("country_code") or "").strip().upper()
+
+        if not _names_match(name, cand_name):
+            continue
+        if expected_country:
+            if expected_country in ("india", "in"):
+                if cand_cc != "IN" and cand_country != "india":
+                    continue
+            elif cand_country != expected_country:
+                continue
+        if state and not _states_match(state, cand_admin1):
+            continue
+
+        coord = _valid_lat_lon(item.get("latitude"), item.get("longitude"))
+        if coord:
+            rounded = (round(coord[0], 6), round(coord[1], 6))
+            _GEOCODE_CACHE[cache_key] = rounded
+            return rounded
+
+    _GEOCODE_CACHE[cache_key] = None
+    return None
+
+
+def resolve_and_persist_coordinates(db, destination) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Resolve verified (lat, lon) for a Destination ORM record using:
+      1. Existing valid DB coordinates
+      2. Verified local datasets (hotels.csv / attractions.csv median, outlier-safe)
+      3. Validated free Open-Meteo Geocoding API (name + state + country match)
+      4. Exact curated key lookup (never substring-matching 'india')
+    Persists newly verified coordinates to the database when possible.
+    """
+    if destination is None:
+        return (None, None)
+
+    existing = _valid_lat_lon(getattr(destination, "lat", None), getattr(destination, "lon", None))
+    if existing:
+        return existing
+
+    name = str(getattr(destination, "name", "") or "").strip()
+    state = str(getattr(destination, "state", "") or "").strip() or None
+    country = str(getattr(destination, "country", "") or "India").strip() or "India"
+    csv_id = str(getattr(destination, "csv_destination_id", "") or "").strip().upper()
+
+    norm_name = _norm_place(name)
+    norm_state = _norm_place(state)
+    alias_name = _CITY_ALIASES.get(norm_name)
+
+    resolved: Optional[Tuple[float, float]] = None
+
+    # 1. Verified local datasets (hotels.csv / attractions.csv)
+    ds = _load_dataset_coords()
+    if csv_id:
+        resolved = ds["by_dest_id"].get(csv_id)  # type: ignore[index]
+    if not resolved and norm_name and norm_state:
+        resolved = ds["by_city_state"].get((norm_name, norm_state))  # type: ignore[index]
+        if not resolved and alias_name:
+            resolved = ds["by_city_state"].get((alias_name, norm_state))  # type: ignore[index]
+    if not resolved and norm_name and not norm_state:
+        resolved = ds["by_city"].get(norm_name)  # type: ignore[index]
+        if not resolved and alias_name:
+            resolved = ds["by_city"].get(alias_name)  # type: ignore[index]
+
+    # 2. Free Open-Meteo Geocoding API (strict name + state + country validation)
+    if not resolved and name:
+        resolved = geocode_open_meteo(name, state=state, country=country)
+
+    # 3. Exact curated fallback (only exact city match, never generic country fallback)
+    if not resolved and name:
+        exact_key = name.strip().lower()
+        if exact_key not in ("india", "japan", "france", "uae", "germany"):
+            exact_coord = guess_coordinates(exact_key)
+            if exact_coord:
+                resolved = exact_coord
+
+    if not resolved:
+        return (None, None)
+
+    lat, lon = resolved
+    try:
+        destination.lat = lat
+        destination.lon = lon
+        if db is not None and getattr(destination, "id", None) is not None:
+            db.add(destination)
+            db.commit()
+            db.refresh(destination)
+    except Exception as exc:
+        try:
+            if db is not None:
+                db.rollback()
+        except Exception:
+            pass
+        print(f"[GeoLookup] Could not persist coordinates for '{name}': {exc}")
+
+    return (lat, lon)
+
+
 def guess_coordinates(name: str):
     if not name:
         return None
@@ -243,6 +567,28 @@ def get_nearby_attractions(lat: float, lon: float, max_results: int = 6):
         },
     }
 
+    def dataset_attractions_fallback():
+        _load_dataset_coords()
+        if not _ATTRACTIONS_CACHE:
+            return []
+        nearby = []
+        for item in _ATTRACTIONS_CACHE:
+            dist_km = _haversine_km(lat, lon, float(item["lat"]), float(item["lon"]))
+            if dist_km <= 25.0:
+                nearby.append({
+                    "name": item["name"],
+                    "category": item.get("category") or None,
+                    "rating": item.get("rating") or None,
+                    "lat": item["lat"],
+                    "lon": item["lon"],
+                    "distance_m": round(dist_km * 1000),
+                    "distance_km": round(dist_km, 2),
+                    "distance_type": "straight_line_haversine_estimate",
+                    "source": "verified_dataset",
+                })
+        nearby.sort(key=lambda x: (-(x.get("rating") or 0.0), x.get("distance_km") or 999.0))
+        return nearby[:max_results]
+
     def curated_fallback():
         for destination, info in fallback_places.items():
             ref_lat, ref_lon = info["coords"]
@@ -257,7 +603,8 @@ def get_nearby_attractions(lat: float, lon: float, max_results: int = 6):
                 ]
         return []
 
-    if api_key:
+    global _OPENTRIPMAP_AUTH_FAILED
+    if api_key and not _OPENTRIPMAP_AUTH_FAILED:
         url = "https://api.opentripmap.com/0.1/en/places/radius"
         params = {
             "radius": 5000,
@@ -270,7 +617,7 @@ def get_nearby_attractions(lat: float, lon: float, max_results: int = 6):
         }
 
         try:
-            response = requests.get(url, params=params, timeout=15)
+            response = requests.get(url, params=params, timeout=6)
 
             if response.status_code == 200:
                 data = response.json()
@@ -288,18 +635,22 @@ def get_nearby_attractions(lat: float, lon: float, max_results: int = 6):
                         return live_places[:max_results]
                 else:
                     print("[Attractions] Unexpected API response format.")
-            elif response.status_code == 401:
+            elif response.status_code in (401, 403):
+                _OPENTRIPMAP_AUTH_FAILED = True
                 print(
-                    "[Attractions] OpenTripMap API returned HTTP 401 Unauthorized "
-                    "(invalid or unauthenticated OPENTRIPMAP_API_KEY). Using curated destination fallback."
+                    f"[Attractions] OpenTripMap API returned HTTP {response.status_code} "
+                    "(invalid or unauthenticated OPENTRIPMAP_API_KEY). Disabling OpenTripMap calls and using verified dataset/curated fallback."
                 )
             else:
                 print(
                     f"[Attractions] HTTP {response.status_code}; "
-                    "trying curated fallback."
+                    "trying verified dataset/curated fallback."
                 )
 
         except (requests.exceptions.RequestException, ValueError) as exc:
             print(f"[Attractions] API request failed: {exc}")
 
+    ds_places = dataset_attractions_fallback()
+    if ds_places:
+        return ds_places
     return curated_fallback()

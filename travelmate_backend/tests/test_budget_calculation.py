@@ -243,9 +243,11 @@ class TestBudgetCalculationRegression:
         budget = data["plan"]["budget"]
         breakdown = budget["breakdown"]
 
-        # Package must be accounted for exactly once
+        # Default nights = max(0, 5 - 1) = 4, 2 travelers / 2 per room = 1 room
+        assert budget["nights"] == 4
+        assert budget["rooms_needed"] == 1
         assert breakdown.get("package") == 8500
-        assert breakdown["hotel"] == 19000
+        assert breakdown["hotel"] == 15200
         assert breakdown["emergency_reserve"] == 3000
 
         # CRITICAL REGRESSION: Transportation, food, activities, misc MUST NOT BE ZERO!
@@ -274,7 +276,7 @@ class TestBudgetCalculationRegression:
             "package_id": pkg.id,
         })
 
-        # 2. Now select cheaper hotel (Shimla Budget Inn: 1800/night * 5 = 9000)
+        # 2. Now select cheaper hotel (Shimla Budget Inn: 1800/night * 4 nights = 7200)
         res = client.post("/hotels/select", json={
             "session_id": session.session_id,
             "destination_id": dest.id,
@@ -285,8 +287,8 @@ class TestBudgetCalculationRegression:
         budget = data["plan"]["budget"]
         breakdown = budget["breakdown"]
 
-        # Hotel cost should now be 9000
-        assert breakdown["hotel"] == 9000
+        # Hotel cost should now be 7200
+        assert breakdown["hotel"] == 7200
         assert breakdown["package"] == 8500
         assert breakdown["emergency_reserve"] == 3000
 
@@ -296,12 +298,16 @@ class TestBudgetCalculationRegression:
         assert breakdown["activities"] > 0
         assert breakdown["miscellaneous"] > 0
 
-        # Estimated total must equal total budget (₹30,000)
-        assert budget["estimated_total"] == 30000
-        assert budget["remaining_budget"] == 0
-        assert budget["status"] in ("Within Budget", "Near Budget Limit")
-        assert budget["cost_per_traveler"] == 15000
-        assert budget["cost_per_day"] == 6000
+        # Savings-oriented: total budget (₹30,000) is a ceiling, not a mandatory target
+        assert budget["estimated_total"] == sum(breakdown.values())
+        assert budget["estimated_total"] < 30000
+        assert budget["remaining_budget"] == 30000 - budget["estimated_total"]
+        assert budget["remaining_budget"] > 0
+        assert budget["potential_savings"] == budget["remaining_budget"]
+        assert budget["savings_pct"] > 0
+        assert budget["status"] == "Within Budget"
+        assert budget["cost_per_traveler"] == round(budget["estimated_total"] / 2)
+        assert budget["cost_per_day"] == round(budget["estimated_total"] / 5)
 
         # Verify DB persistence
         db.expire_all()
@@ -309,8 +315,94 @@ class TestBudgetCalculationRegression:
             ConversationSession.session_id == session.session_id
         ).first()
         saved_budget = reloaded.generated_plan["budget"]
-        assert saved_budget["breakdown"]["hotel"] == 9000
-        assert saved_budget["estimated_total"] == 30000
+        assert saved_budget["breakdown"]["hotel"] == 7200
+        assert saved_budget["estimated_total"] == budget["estimated_total"]
+        assert saved_budget["potential_savings"] == budget["potential_savings"]
+
+    def test_savings_oriented_budget_does_not_exhaust_30000_limit_and_recalculates_on_changes(self, db):
+        """
+        With a ₹30,000 budget ceiling (5 days, 2 travelers, Budget Inn ₹1,800/night),
+        flexible costs stay realistic instead of inflating to exhaust ₹30,000.
+        """
+        dest, expensive_hotel, cheap_hotel, pkg, session = _seed_shimla_environment(db)
+
+        cheap_hotel_dict = {"id": cheap_hotel.id, "name": cheap_hotel.name, "price_per_night": 1800.0}
+        exp_hotel_dict = {"id": expensive_hotel.id, "name": expensive_hotel.name, "price_per_night": 3800.0}
+
+        base_budget = allocate_budget(
+            db,
+            slots={"budget": "30000", "duration_days": 5, "travelers": 2},
+            duration_days=5,
+            travelers=2,
+            destination_id=dest.id,
+            selected_hotel=cheap_hotel_dict,
+        )
+        assert base_budget["breakdown"]["hotel"] == 7200
+        assert base_budget["breakdown"]["emergency_reserve"] == 3000
+        assert base_budget["estimated_total"] < 30000
+        assert base_budget["remaining_budget"] > 0
+        assert base_budget["potential_savings"] == base_budget["remaining_budget"]
+        assert base_budget["status"] == "Within Budget"
+
+        # Higher preference (flight + adventure) raises relevant flexible estimates without burning all budget
+        pref_budget = allocate_budget(
+            db,
+            slots={
+                "budget": "30000",
+                "duration_days": 5,
+                "travelers": 2,
+                "transport_pref": "flight",
+                "travel_style": "adventure",
+                "interests": "trekking,paragliding,rafting",
+            },
+            duration_days=5,
+            travelers=2,
+            destination_id=dest.id,
+            selected_hotel=cheap_hotel_dict,
+        )
+        assert pref_budget["breakdown"]["transportation"] > base_budget["breakdown"]["transportation"]
+        assert pref_budget["breakdown"]["activities"] > base_budget["breakdown"]["activities"]
+        assert pref_budget["breakdown"]["miscellaneous"] == base_budget["breakdown"]["miscellaneous"]
+        assert pref_budget["estimated_total"] <= 30000
+        assert pref_budget["potential_savings"] < base_budget["potential_savings"]
+
+        # Switching to a pricier hotel recalculates savings downward accurately
+        pricier_budget = allocate_budget(
+            db,
+            slots={"budget": "30000", "duration_days": 5, "travelers": 2},
+            duration_days=5,
+            travelers=2,
+            destination_id=dest.id,
+            selected_hotel=exp_hotel_dict,
+        )
+        assert pricier_budget["breakdown"]["hotel"] == 15200
+        assert pricier_budget["status"] == "Over Budget"
+        assert pricier_budget["remaining_budget"] < 0
+        assert pricier_budget["potential_savings"] == 0
+        assert pricier_budget["savings_pct"] == 0.0
+
+        # Selecting a package updates savings vs. no-package estimate
+        pkg_dict = {
+            "id": pkg.id,
+            "title": pkg.title,
+            "price_per_package": 8500.0,
+            "duration_days": 3,
+            "amenities": "Guided tours,Local transport,Sightseeing pass,Breakfast",
+            "category": "tour_operator",
+        }
+        pkg_budget = allocate_budget(
+            db,
+            slots={"budget": "30000", "duration_days": 5, "travelers": 2},
+            duration_days=5,
+            travelers=2,
+            destination_id=dest.id,
+            selected_hotel=cheap_hotel_dict,
+            selected_package=pkg_dict,
+        )
+        assert pkg_budget["breakdown"]["package"] == 8500
+        assert pkg_budget["estimated_total"] < 30000
+        assert pkg_budget["potential_savings"] > 0
+        assert pkg_budget["potential_savings"] != base_budget["potential_savings"]
 
     def test_over_budget_scenario_with_low_total_budget(self, db):
         """When user has a low budget (₹15,000) for 5 days 2 travelers, estimates remain non-zero and Over Budget is flagged."""
@@ -327,7 +419,7 @@ class TestBudgetCalculationRegression:
         )
 
         breakdown = budget["breakdown"]
-        assert breakdown["hotel"] == 19000
+        assert breakdown["hotel"] == 15200
         assert breakdown["emergency_reserve"] == 1500
         assert breakdown["transportation"] > 0
         assert breakdown["food"] > 0
@@ -371,3 +463,132 @@ class TestBudgetCalculationRegression:
         assert breakdown["activities"] > 0
         assert breakdown["miscellaneous"] > 0
         assert budget["estimated_total"] == sum(breakdown.values())
+
+    def test_default_nights_zero_for_day_trip_and_respects_explicit_nights_and_occupancy(self, db):
+        dest, expensive_hotel, cheap_hotel, pkg, session = _seed_shimla_environment(db)
+
+        day_trip = allocate_budget(
+            db,
+            slots={"budget": "10000", "duration_days": 1, "travelers": 4},
+            duration_days=1,
+            travelers=4,
+            destination_id=dest.id,
+            selected_hotel={"id": cheap_hotel.id, "name": cheap_hotel.name, "price_per_night": 1800.0},
+        )
+        assert day_trip["nights"] == 0
+        assert day_trip["rooms_needed"] == 0
+        assert day_trip["breakdown"]["hotel"] == 0
+
+        explicit_and_quad = allocate_budget(
+            db,
+            slots={"budget": "30000", "duration_days": 4, "nights": 2, "travelers": 4},
+            duration_days=4,
+            travelers=4,
+            destination_id=dest.id,
+            selected_hotel={"id": cheap_hotel.id, "name": cheap_hotel.name, "price_per_night": 1800.0, "max_occupancy": 4},
+        )
+        assert explicit_and_quad["nights"] == 2
+        assert explicit_and_quad["rooms_needed"] == 1
+        assert explicit_and_quad["breakdown"]["hotel"] == 3600
+
+        default_double = allocate_budget(
+            db,
+            slots={"budget": "30000", "duration_days": 4, "travelers": 4},
+            duration_days=4,
+            travelers=4,
+            destination_id=dest.id,
+            selected_hotel={"id": cheap_hotel.id, "name": cheap_hotel.name, "price_per_night": 1800.0},
+        )
+        assert default_double["nights"] == 3
+        assert default_double["rooms_needed"] == 2
+        assert default_double["breakdown"]["hotel"] == 10800
+
+    def test_package_uses_actual_nights_and_unverified_pricing_basis_warning(self, db):
+        from app.services.package_recommender import recommend_packages
+
+        dest, expensive_hotel, cheap_hotel, pkg, session = _seed_shimla_environment(db)
+
+        recs = recommend_packages(db, dest.id, {"duration_days": 3, "travelers": 2, "budget": "medium"})
+        assert recs and recs[0]["pricing_basis"] is None
+
+        pkg_with_2_nights = {
+            "id": 1001,
+            "title": "3D/2N Stay Package",
+            "price_per_package": 8000.0,
+            "duration_days": 3,
+            "nights": 2,
+            "capacity": 2,
+            "includes_hotel": True,
+            "amenities": ["Hotel Stay"],
+        }
+        budget = allocate_budget(
+            db,
+            slots={"budget": "30000", "duration_days": 4, "travelers": 4},
+            duration_days=4,
+            travelers=4,
+            destination_id=dest.id,
+            selected_hotel={"id": cheap_hotel.id, "name": cheap_hotel.name, "price_per_night": 2000.0},
+            selected_package=pkg_with_2_nights,
+        )
+        # 4-day trip => 3 nights, package covers 2 nights => 1 uncovered night * 2 rooms * 2000 = 4000
+        assert budget["nights"] == 3
+        assert budget["package_nights"] == 2
+        assert budget["uncovered_nights"] == 1
+        assert budget["breakdown"]["hotel"] == 4000
+        assert budget["breakdown"]["package"] == 8000
+        assert any("pricing basis" in w.lower() for w in budget["compatibility_warnings"])
+        assert any("capacity" in w.lower() for w in budget["compatibility_warnings"])
+
+        per_person_pkg = {**pkg_with_2_nights, "pricing_basis": "per_person", "capacity": 6}
+        pp_budget = allocate_budget(
+            db,
+            slots={"budget": "50000", "duration_days": 4, "travelers": 4},
+            duration_days=4,
+            travelers=4,
+            destination_id=dest.id,
+            selected_hotel={"id": cheap_hotel.id, "name": cheap_hotel.name, "price_per_night": 2000.0},
+            selected_package=per_person_pkg,
+        )
+        assert pp_budget["breakdown"]["package"] == 32000
+        assert not any("pricing basis" in w.lower() for w in pp_budget["compatibility_warnings"])
+
+    def test_refinement_refreshes_selected_destination_on_destination_change(self, db):
+        from unittest.mock import patch
+        from app.services.refinement_engine import apply_refinement, _keyword_fallback
+
+        dest_puri = Destination(name="Puri", country="India", state="Odisha", lat=19.8135, lon=85.8312, category="Heritage")
+        dest_pondy = Destination(name="Pondicherry", country="India", state="Puducherry", lat=11.9416, lon=79.8083, category="Beach")
+        db.add_all([dest_puri, dest_pondy])
+        db.flush()
+
+        updated_slots, change_type, _rem, _reply = _keyword_fallback("Change destination from Puri to Pondicherry")
+        assert change_type == "destination"
+        assert updated_slots.get("destination") == "Pondicherry"
+
+        initial_plan = {
+            "selected_destination": {"destination_id": dest_puri.id, "destination_name": "Puri"},
+            "destinations": [{"id": dest_puri.id, "name": "Puri"}],
+            "trip_overview": {"primary_destination": "Puri", "duration_days": 3, "travelers": 2},
+            "budget": {},
+            "day_wise_itinerary": [],
+        }
+        # Simulate generate_plan omitting selected_destination AND change_type misclassified as preference
+        stub_pondy_plan = {
+            "destinations": [{"id": dest_pondy.id, "name": "Pondicherry", "state": "Puducherry", "country": "India", "latitude": 11.9416, "longitude": 79.8083, "category": "Beach"}],
+            "trip_overview": {"primary_destination": "Pondicherry", "duration_days": 3, "travelers": 2},
+            "budget": {},
+            "day_wise_itinerary": [],
+        }
+        with patch("app.services.refinement_engine.generate_plan", return_value=stub_pondy_plan):
+            new_plan, new_slots = apply_refinement(
+                db,
+                current_slots={"destination": "Puri", "duration_days": 3, "travelers": 2, "budget": "20000", "travel_style": "cultural"},
+                plan=initial_plan,
+                change_type="preference",
+                extracted_slots={"destination": "Pondicherry"},
+                remove_package=False,
+            )
+        assert new_slots["destination"] == "Pondicherry"
+        assert new_plan["selected_destination"]["destination_id"] == dest_pondy.id
+        assert new_plan["selected_destination"]["destination_name"] == "Pondicherry"
+        assert new_plan["selected_destination"]["state"] == "Puducherry"

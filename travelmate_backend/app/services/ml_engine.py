@@ -208,6 +208,61 @@ class MLEngine:
                 _cached_feature_names = self._feature_names
 
     @staticmethod
+    def _derive_supported_categories(row) -> set:
+        """Derive supported destination categories from primary category, description, and activity flags."""
+        cats = set()
+        primary = str(row.get("category") or "").strip().casefold()
+        if primary:
+            cats.add(primary)
+
+        desc = str(row.get("description") or "").strip().casefold()
+        has_adv = row.get("has_adventure_activities")
+        try:
+            if has_adv is not None and not pd.isna(has_adv) and float(has_adv) >= 1.0:
+                cats.add("adventure")
+        except (TypeError, ValueError):
+            pass
+
+        if "adventure" in desc or "trek" in desc or "rafting" in desc:
+            cats.add("adventure")
+        if "spiritual" in desc or "pilgrimage" in desc or "temple" in desc:
+            cats.add("spiritual")
+        if "cultural" in desc or "heritage" in desc or primary == "heritage":
+            cats.add("cultural")
+            cats.add("heritage")
+        if "relax" in desc or primary == "beach":
+            cats.add("relaxing")
+        if "nature" in desc or primary in ("forest", "hill station"):
+            cats.add("nature")
+
+        return cats
+
+    @staticmethod
+    def _style_compatible_mask(df, travel_style: str):
+        """Return a boolean mask of destinations compatible with the user's travel style."""
+        style = str(travel_style or "").strip().casefold()
+        if "supported_categories" not in df.columns:
+            supported = df.apply(MLEngine._derive_supported_categories, axis=1)
+        else:
+            supported = df["supported_categories"]
+
+        if style in ("adventure", "adventurous", "thrill"):
+            return supported.apply(lambda cats: "adventure" in cats)
+        if style in ("cultural", "culture", "heritage"):
+            return supported.apply(lambda cats: "cultural" in cats or "heritage" in cats)
+        if style in ("spiritual", "pilgrimage"):
+            return supported.apply(lambda cats: "spiritual" in cats or "heritage" in cats)
+        if style in ("relaxing", "relax", "leisure"):
+            return supported.apply(
+                lambda cats: "relaxing" in cats or "beach" in cats or "hill station" in cats or "nature" in cats
+            )
+        if style == "nature":
+            return supported.apply(
+                lambda cats: "nature" in cats or "forest" in cats or "hill station" in cats
+            )
+        return pd.Series(True, index=df.index)
+
+    @staticmethod
     def _season_months(season):
         season = str(season or "").strip().casefold()
         mapping = {
@@ -293,10 +348,11 @@ class MLEngine:
         ):
             df[field] = user_profile[field]
 
-        df["category_match"] = (
-            df["category"].fillna("").astype(str).str.casefold()
-            == str(user_profile["preferred_category"]).strip().casefold()
-        ).astype(int)
+        df["supported_categories"] = df.apply(self._derive_supported_categories, axis=1)
+        pref_cat = str(user_profile["preferred_category"]).strip().casefold()
+        df["category_match"] = df["supported_categories"].apply(
+            lambda cats: 1 if pref_cat in cats else 0
+        )
 
         budget_levels = {"Low": 1, "Medium": 2, "High": 3}
         user_level = budget_levels[user_profile["budget"]]
@@ -428,16 +484,23 @@ class MLEngine:
 
         enriched["recommendation_score"] = enriched["ml_score"]
 
+        if "supported_categories" not in enriched.columns:
+            enriched["supported_categories"] = enriched.apply(
+                self._derive_supported_categories, axis=1
+            )
+
         effective_category = category_filter or user_profile.get("preferred_category")
         if effective_category:
-            mask = (
-                enriched["category"].fillna("").astype(str).str.strip()
-                .str.casefold()
-                == str(effective_category).strip().casefold()
-            )
+            eff_key = str(effective_category).strip().casefold()
+            mask = enriched["supported_categories"].apply(lambda cats: eff_key in cats)
             filtered = enriched.loc[mask]
             if not filtered.empty:
                 enriched = filtered
+
+        style_mask = self._style_compatible_mask(enriched, user_profile.get("travel_style", ""))
+        style_filtered = enriched.loc[style_mask]
+        if not style_filtered.empty:
+            enriched = style_filtered
 
         # Budget hard constraint: for Low budget, prefer destinations within budget limit
         if user_profile.get("budget") == "Low":

@@ -193,7 +193,7 @@ class TestGeoLookupCuratedFallback:
             assert len(attractions) > 0
             names = [a["name"].lower() for a in attractions]
             assert any("lalbagh" in n or "cubbon" in n or "palace" in n for n in names)
-            assert all(a["source"] == "curated" for a in attractions)
+            assert all(a["source"] in ("curated", "verified_dataset") for a in attractions)
 
 
 class TestItineraryRegeneration:

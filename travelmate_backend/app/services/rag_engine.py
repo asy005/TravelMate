@@ -247,7 +247,13 @@ def fallback_recommendation(query: str, context: str, destination_name: Optional
         "description": description
     }
 
-def query_knowledge_base(query: str, top_k: int = 4, destination_name: Optional[str] = None) -> Dict:
+def query_knowledge_base(
+    query: str,
+    top_k: int = 4,
+    destination_name: Optional[str] = None,
+    state: Optional[str] = None,
+    destination_id: Optional[str] = None,
+) -> Dict:
     global vector_store
 
     print("[RAG] Received query:", query)
@@ -268,6 +274,9 @@ def query_knowledge_base(query: str, top_k: int = 4, destination_name: Optional[
                 break
 
     if vector_store is None:
+        ensure_initialized()
+
+    if vector_store is None:
         print("[RAG] Vector store not initialized")
         fallback = fallback_recommendation(query, "", destination_name=target_dest)
         best_dest = target_dest or fallback.get("destination")
@@ -285,25 +294,38 @@ def query_knowledge_base(query: str, top_k: int = 4, destination_name: Optional[
 
     if target_dest:
         dest_key = target_dest.lower()
-        matching_docs = [d for d in docs if dest_key in d.page_content.lower()]
+        dest_pattern = re.compile(rf"\b{re.escape(dest_key)}\b", re.IGNORECASE)
+        state_key = (state or "").strip().lower()
+        state_pattern = (
+            re.compile(rf"\b{re.escape(state_key)}\b", re.IGNORECASE)
+            if state_key else None
+        )
+
+        # Reject chunks with unrelated volcanic/island content unless destination itself is one
+        island_volcano_markers = (
+            "volcano", "volcanic", "eruption", "lava", "magma",
+            "barren island", "andaman", "nicobar", "lakshadweep",
+        )
+        is_island_dest = any(
+            m in dest_key for m in ("andaman", "nicobar", "lakshadweep", "havelock", "port blair", "island")
+        )
+
+        def _is_clean_chunk(text: str) -> bool:
+            low = text.lower()
+            if not is_island_dest and any(m in low for m in island_volcano_markers):
+                return False
+            return True
+
+        matching_docs = [
+            d for d in docs
+            if (dest_pattern.search(d.page_content) or (state_pattern and state_pattern.search(d.page_content)))
+            and _is_clean_chunk(d.page_content)
+        ]
         if matching_docs:
             docs = matching_docs[:top_k]
         else:
-            foreign_markers = [
-                "gokarna", "ganpatipule", "pondicherry", "goa", "kerala backwaters",
-                "kudle beach", "om beach", "miramar beach"
-            ]
-            if dest_key not in ("gokarna", "goa", "pondicherry", "puducherry", "ganpatipule"):
-                uncontaminated = [
-                    d for d in docs
-                    if not any(marker in d.page_content.lower() for marker in foreign_markers)
-                ]
-                if uncontaminated:
-                    docs = uncontaminated[:top_k]
-                else:
-                    docs = []
-            else:
-                docs = docs[:top_k]
+            # Never return arbitrary ungrounded PDF chunks for an explicit destination
+            docs = []
     else:
         docs = docs[:top_k]
 

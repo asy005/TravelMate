@@ -4,7 +4,7 @@
  * Shows ranking, destination name, image/reason, and supported cost information.
  * Selecting an option preserves existing preferences and continues trip planning.
  */
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -50,7 +50,7 @@ function toMLCategory(style: any, mood: any, interests: any): string {
   if (combined.includes("heritage") || combined.includes("historical") || combined.includes("cultural") || combined.includes("temple")) return "Heritage";
   if (combined.includes("forest") || combined.includes("wildlife") || combined.includes("jungle")) return "Forest";
   if (combined.includes("desert")) return "Desert";
-  if (combined.includes("adventure") || combined.includes("trek") || combined.includes("rafting")) return "Adventure";
+  if (combined.includes("adventure") || combined.includes("adventurous") || combined.includes("trek") || combined.includes("rafting")) return "Adventure";
   if (combined.includes("city") || combined.includes("urban")) return "Urban";
   if (combined.includes("relax") || combined.includes("romantic") || combined.includes("couple")) return "Beach";
   // If no slots collected yet (blank conversation), pick Beach as the universal default
@@ -88,8 +88,10 @@ export const TopRecommendations = ({ slots = {}, onSelect, className = "" }: Pro
   const [recs, setRecs] = useState<MLRecommendation[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
 
   const fetchRecs = async () => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -101,6 +103,7 @@ export const TopRecommendations = ({ slots = {}, onSelect, className = "" }: Pro
         preferred_season: currentSeason(slots.start_date),
         top_k: 3,
       });
+      if (seq !== fetchSeqRef.current) return;
 
       // Deduplicate by destination name; keep up to 3 distinct destinations
       const seen = new Set<string>();

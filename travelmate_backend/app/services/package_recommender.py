@@ -22,9 +22,9 @@ def recommend_packages(
     slots: Dict[str, Any],
     max_results: int = 3,
 ) -> List[Dict[str, Any]]:
-    tier = budget_tier(slots.get("budget"))
     duration_days = slots.get("duration_days")
     travelers = slots.get("travelers") or 1
+    tier = budget_tier(slots.get("budget"), duration_days=duration_days, travelers=travelers)
 
     q = db.query(Package).filter(Package.destination_id == destination_id)
 
@@ -40,6 +40,14 @@ def recommend_packages(
             return 0
         return -abs(p.duration_days - int(duration_days))  # closer to 0 is better
 
+    if duration_days:
+        exact_or_close = [
+            p for p in results
+            if not p.duration_days or abs(p.duration_days - int(duration_days)) <= 1
+        ]
+        if exact_or_close:
+            results = exact_or_close
+
     results = sorted(
         results,
         key=lambda p: (_duration_fit(p), p.rating or 0),
@@ -51,6 +59,8 @@ def recommend_packages(
         for pt in db.query(Partner).filter(Partner.id.in_([p.partner_id for p in results])).all()
     } if results else {}
 
+    trip_days = int(duration_days) if duration_days else None
+
     return [
         {
             "id": p.id,
@@ -58,9 +68,23 @@ def recommend_packages(
             "description": clean_display_name(p.description),
             "category": p.category,
             "duration_days": p.duration_days,
+            "nights": (
+                getattr(p, "nights", None)
+                if getattr(p, "nights", None) is not None
+                else (max(0, int(p.duration_days) - 1) if p.duration_days is not None else None)
+            ),
+            "duration_compatible": (
+                True if (not trip_days or not p.duration_days or p.duration_days == trip_days) else False
+            ),
+            "duration_mismatch_note": (
+                f"Package is {p.duration_days} days vs your {trip_days}-day trip."
+                if (trip_days and p.duration_days and p.duration_days != trip_days)
+                else None
+            ),
             "capacity": p.capacity,
             "price_tier": p.price_tier,
             "price_per_package": p.price_per_package,
+            "pricing_basis": getattr(p, "pricing_basis", None),
             "rating": p.rating,
             "amenities": (p.amenities or "").split(",") if p.amenities else [],
             "thumbnail_url": p.thumbnail_url,
@@ -74,23 +98,18 @@ def should_recommend_packages(slots: Dict[str, Any], packages: List[Dict[str, An
     """
     Decides whether packages are actually worth surfacing for this trip,
     rather than always bolting them on whenever any exist. A package is
-    worth showing when it reasonably fits the trip's duration or the
-    traveler's stated style suggests a guided/structured experience.
+    worth showing when it reasonably fits the trip's duration.
     """
     if not packages:
         return False
 
-    travel_style = (slots.get("travel_style") or "").lower()
-    interests = (slots.get("interests") or "").lower()
-    guided_signal = any(
-        k in travel_style or k in interests
-        for k in ["guided", "tour", "adventure", "trek", "cultural", "heritage"]
-    )
-
     duration_days = slots.get("duration_days")
+    if not duration_days:
+        return True
+
     close_duration_match = any(
-        p.get("duration_days") and duration_days and abs(p["duration_days"] - int(duration_days)) <= 2
+        p.get("duration_days") and abs(int(p["duration_days"]) - int(duration_days)) <= 1
         for p in packages
     )
 
-    return guided_signal or close_duration_match
+    return close_duration_match

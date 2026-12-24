@@ -95,9 +95,13 @@ def _keyword_fallback(user_message: str) -> Tuple[Dict[str, Any], str, bool, str
             updated_slots["food_pref"] = text
         if any(k in text for k in ["trek", "adventure"]):
             updated_slots["interests"] = text
-    elif any(k in text for k in ["choose", "select", "plan my trip to", "instead", "prefer somewhere", "different place", "beach", "mountain", "alternative", "alternatives", "other destination", "different destination", "other options", "different options", "more options"]):
+    elif any(k in text for k in ["choose", "select", "plan my trip to", "change destination", "switch destination", "switch to", "change to", "instead", "prefer somewhere", "different place", "beach", "mountain", "alternative", "alternatives", "other destination", "different destination", "other options", "different options", "more options"]):
         change_type = "destination"
-        choose_match = re.search(r"(?:choose|select|plan my trip to|go to)\s+([A-Za-z\s'-]+)", text, re.IGNORECASE)
+        choose_match = re.search(
+            r"(?:change\s+(?:the\s+|my\s+)?destination(?:\s+from\s+[A-Za-z\s'-]+?)?\s+to|switch(?:\s+(?:the\s+|my\s+)?destination)?(?:\s+from\s+[A-Za-z\s'-]+?)?\s+to|change\s+to|choose|select|plan my trip to|go to)\s+([A-Za-z\s'-]+)",
+            text,
+            re.IGNORECASE,
+        )
         if choose_match:
             dest_cand = choose_match.group(1).strip(" .!,")
             if dest_cand:
@@ -158,8 +162,35 @@ def apply_refinement(
     # Destination changes (or no existing destination to refine) -> the only
     # case that regenerates the full plan, since everything downstream
     # (weather, itinerary, recommendations) depends on the destination.
-    if change_type == "destination" or not destinations:
-        return generate_plan(db, updated_slots), updated_slots
+    prev_dest = str(
+        current_slots.get("destination")
+        or (destinations[0].get("name") if destinations else "")
+        or ""
+    ).strip().casefold()
+    new_dest = str(extracted_slots.get("destination") or "").strip().casefold()
+    destination_changed = bool(new_dest and new_dest != prev_dest)
+
+    if change_type == "destination" or destination_changed or not destinations:
+        new_plan = generate_plan(db, updated_slots)
+        if isinstance(new_plan, dict) and new_plan.get("destinations"):
+            new_primary = new_plan["destinations"][0]
+            sel = new_plan.get("selected_destination")
+            if (
+                not isinstance(sel, dict)
+                or sel.get("destination_id") != new_primary.get("id")
+                or sel.get("destination_name") != new_primary.get("name")
+            ):
+                new_plan["selected_destination"] = {
+                    "destination_id": new_primary.get("id"),
+                    "csv_destination_id": new_primary.get("csv_destination_id"),
+                    "destination_name": new_primary.get("name"),
+                    "state": new_primary.get("state"),
+                    "country": new_primary.get("country"),
+                    "latitude": new_primary.get("latitude"),
+                    "longitude": new_primary.get("longitude"),
+                    "category": new_primary.get("category"),
+                }
+        return new_plan, updated_slots
 
     primary = destinations[0]
     dest_id = primary["id"]
@@ -196,7 +227,27 @@ def apply_refinement(
             selected_package=selected_package,
         )
 
+    from app.services.plan_orchestrator import _llm_travel_tips
+
     destinations[0] = primary
     plan["destinations"] = destinations
     plan["slots_used"] = updated_slots
+    if "trip_overview" in plan and isinstance(plan["trip_overview"], dict):
+        plan["trip_overview"]["duration_days"] = duration_days
+        plan["trip_overview"]["travelers"] = travelers
+        plan["trip_overview"]["budget"] = updated_slots.get("budget")
+        plan["trip_overview"]["travel_style"] = updated_slots.get("travel_style")
+        plan["trip_overview"]["primary_destination"] = primary.get("name")
+    plan["selected_destination"] = {
+        "destination_id": primary.get("id"),
+        "csv_destination_id": primary.get("csv_destination_id"),
+        "destination_name": primary.get("name"),
+        "state": primary.get("state"),
+        "country": primary.get("country"),
+        "latitude": primary.get("latitude"),
+        "longitude": primary.get("longitude"),
+        "category": primary.get("category"),
+    }
+    if change_type == "preference":
+        plan["travel_tips"] = _llm_travel_tips([primary.get("name", "your destination")], updated_slots)
     return plan, updated_slots

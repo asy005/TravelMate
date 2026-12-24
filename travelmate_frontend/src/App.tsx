@@ -1,8 +1,9 @@
+import { useContext } from "react";
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 
 import Index from "./pages/Index";
 import NotFound from "./pages/NotFound";
@@ -23,9 +24,24 @@ import BookingConfirmation from "./pages/BookingConfirmation";
 import PartnerRegister from "./pages/Partner/PartnerRegister";
 import PartnerDashboard from "./pages/Partner/PartnerDashboard";
 import RequireAuth from "./hooks/RequireAuth";
+import { AuthContext } from "./hooks/AuthContext";
 import { PageTransition } from "@/components/PageTransition";
 
 const queryClient = new QueryClient();
+
+const HomeRoute = () => {
+  const { token, role } = useContext(AuthContext);
+
+  if (!token) {
+    return <Navigate to="/signup" replace />;
+  }
+
+  if (role === "partner") {
+    return <Navigate to="/partner/dashboard" replace />;
+  }
+
+  return <PageTransition><Index /></PageTransition>;
+};
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
@@ -34,7 +50,7 @@ const App = () => (
       <Sonner />
       <BrowserRouter>
         <Routes>
-          <Route path="/" element={<PageTransition><Index /></PageTransition>} />
+          <Route path="/" element={<HomeRoute />} />
 
           {/* Destination Details Page */}
           <Route path="/destination/:id" element={<PageTransition><DestinationPage /></PageTransition>} />

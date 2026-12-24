@@ -50,6 +50,7 @@ export const HeroSection = () => {
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const isSubmittingRef = useRef(false);
+  const requestSeqRef = useRef(0);
 
   // Hook up Web Speech API Voice Assistant with active language support
   const voice = useVoiceAssistant({
@@ -130,6 +131,7 @@ export const HeroSection = () => {
     const trimmed = input.trim();
     if (!trimmed || isThinking || isSubmittingRef.current) return;
     isSubmittingRef.current = true;
+    const reqSeq = ++requestSeqRef.current;
 
     // Stop active speech recognition or speech output when sending
     voice.stopListening();
@@ -143,6 +145,7 @@ export const HeroSection = () => {
 
     try {
       const data = await sendAssistantMessage(sessionId, trimmed);
+      if (reqSeq !== requestSeqRef.current) return;
 
       if (!sessionId) {
         setSessionId(data.session_id);
@@ -200,17 +203,21 @@ export const HeroSection = () => {
         voice.speak(replyToDisplay, selectedLang);
       }
     } catch {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content:
-            "Sorry, I'm having trouble reaching the planning engine right now — please try again in a moment.",
-        },
-      ]);
+      if (reqSeq === requestSeqRef.current) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content:
+              "Sorry, I'm having trouble reaching the planning engine right now — please try again in a moment.",
+          },
+        ]);
+      }
     } finally {
-      setIsThinking(false);
-      isSubmittingRef.current = false;
+      if (reqSeq === requestSeqRef.current) {
+        setIsThinking(false);
+        isSubmittingRef.current = false;
+      }
     }
   };
 
@@ -242,6 +249,7 @@ export const HeroSection = () => {
     const sendDestination = async (text: string) => {
       if (isThinking || isSubmittingRef.current) return;
       isSubmittingRef.current = true;
+      const reqSeq = ++requestSeqRef.current;
       voice.stopListening();
       voice.stopSpeaking();
 
@@ -256,6 +264,7 @@ export const HeroSection = () => {
 
       try {
         const data = await sendAssistantMessage(sessionId, text);
+        if (reqSeq !== requestSeqRef.current) return;
 
         if (!sessionId) {
           setSessionId(data.session_id);
@@ -305,17 +314,21 @@ export const HeroSection = () => {
           voice.speak(replyToDisplay, selectedLang);
         }
       } catch {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "assistant",
-            content:
-              "Sorry, I'm having trouble reaching the planning engine right now — please try again in a moment.",
-          },
-        ]);
+        if (reqSeq === requestSeqRef.current) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: "assistant",
+              content:
+                "Sorry, I'm having trouble reaching the planning engine right now — please try again in a moment.",
+            },
+          ]);
+        }
       } finally {
-        setIsThinking(false);
-        isSubmittingRef.current = false;
+        if (reqSeq === requestSeqRef.current) {
+          setIsThinking(false);
+          isSubmittingRef.current = false;
+        }
       }
     };
 

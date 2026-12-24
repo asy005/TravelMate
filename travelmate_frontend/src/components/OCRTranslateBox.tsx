@@ -724,7 +724,7 @@ export const OCRTranslateBox = () => {
               <button
                 type="button"
                 onClick={handleRetryTranslate}
-                disabled={transState === "loading"}
+                disabled={ocrState === "loading"}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-1.5 text-xs font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 disabled:opacity-50 transition-colors"
               >
                 <RefreshCcw className="h-3 w-3" /> Re-translate

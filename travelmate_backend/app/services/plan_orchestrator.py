@@ -8,7 +8,7 @@ from app.services.route_service import get_route_osrm
 from app.services.route_optimizer import optimize_day_route
 from app.services.packing_service import generate_packing
 from app.services.highlights_service import top_highlights_from_rag
-from app.services.geo_lookup import guess_coordinates, get_nearby_attractions
+from app.services.geo_lookup import guess_coordinates, get_nearby_attractions, resolve_and_persist_coordinates, _CITY_ALIASES
 from app.services.llm_gateway import chat_completion, LLMGatewayError
 from app.services.hotel_recommender import recommend_hotels
 from app.services.package_recommender import (
@@ -75,14 +75,14 @@ def _ml_profile_from_slots(slots: Dict[str, Any]) -> Dict[str, Any]:
             break
 
     if not found_cat:
-        if "relax" in style or "chill" in style or "romantic" in style:
-            found_cat = "Beach"
-        elif "adventur" in style or "thrill" in style:
-            found_cat = "Hill Station"
+        if "adventur" in style or "thrill" in style:
+            found_cat = "Adventure"
         elif "cultur" in style or "heritage" in style or "spiritual" in style:
             found_cat = "Heritage"
-        elif "nature" in style:
+        elif "nature" in style or "wildlife" in style:
             found_cat = "Forest"
+        elif "relax" in style or "chill" in style or "romantic" in style:
+            found_cat = "Beach"
         elif "family" in style:
             found_cat = "Hill Station"
         else:
@@ -100,7 +100,11 @@ def _ml_profile_from_slots(slots: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         amount = float(digits)
-        budget = "Low" if amount <= 15000 else "Medium" if amount <= 40000 else "High"
+        days = max(1, int(slots.get("duration_days") or 3))
+        ppl = max(1, int(slots.get("travelers") or 1))
+        # Treat amounts >= 3000 as total trip budget when duration/travelers are known
+        per_person_day = amount / (days * ppl) if amount >= 3000 else amount
+        budget = "Low" if per_person_day <= 2500 else "Medium" if per_person_day <= 6000 else "High"
     except (TypeError, ValueError):
         budget_map = {
             "low": "Low",
@@ -175,6 +179,8 @@ def _find_ml_candidate_destinations(
         category_filter=category,
     )
 
+    pool: List[Destination] = []
+    pool_ids = set(seen_ids)
     for item in recommendations:
         name = str(item.get("destination_name") or "").strip()
         if not name:
@@ -186,28 +192,77 @@ def _find_ml_candidate_destinations(
             .first()
         )
 
-        if destination and destination.id not in seen_ids:
-            results.append(destination)
-            seen_ids.add(destination.id)
+        if destination and destination.id not in pool_ids:
+            pool.append(destination)
+            pool_ids.add(destination.id)
 
-        if len(results) >= max_results:
+        if len(pool) >= 15:
             break
 
     # If fewer than max_results found, complete with verified destinations from the same category
-    if len(results) < max_results:
+    if len(results) + len(pool) < max_results:
+        fallback_q = db.query(Destination)
+        if category and category.lower() != "adventure":
+            fallback_q = fallback_q.filter(Destination.category == category)
+        elif category and category.lower() == "adventure":
+            from sqlalchemy import or_
+            fallback_q = fallback_q.filter(
+                or_(
+                    Destination.category == "Adventure",
+                    Destination.tags.ilike("%adventure%"),
+                    Destination.tags.ilike("%trek%"),
+                    Destination.tags.ilike("%rafting%"),
+                    Destination.description.ilike("%adventure%"),
+                )
+            )
         fallbacks = (
-            db.query(Destination)
-            .filter(Destination.category == category)
+            fallback_q
             .order_by(Destination.avg_rating.desc())
-            .limit(10)
+            .limit(15)
             .all()
         )
         for fb in fallbacks:
-            if fb.id not in seen_ids:
-                results.append(fb)
-                seen_ids.add(fb.id)
-            if len(results) >= max_results:
+            if fb.id not in pool_ids:
+                pool.append(fb)
+                pool_ids.add(fb.id)
+            if len(pool) >= 15:
                 break
+
+    # Budget-aware reranking: preserve ML order within feasible candidates while
+    # prioritizing compatible destinations that actually fit (or come closest to)
+    # the traveler's total budget for travelers/nights/rooms/transport/food/activities.
+    slots_budget = slots.get("budget")
+    duration_days = max(1, int(slots.get("duration_days") or 3))
+    travelers = max(1, int(slots.get("travelers") or 1))
+    if pool and slots_budget not in (None, ""):
+        scored_pool = []
+        for idx, dest in enumerate(pool):
+            try:
+                est = allocate_budget(
+                    db,
+                    slots,
+                    duration_days,
+                    travelers,
+                    destination_id=dest.id,
+                )
+                est_total = float(est.get("estimated_total") or 0.0)
+                tot_budget = float(est.get("total_budget") or 0.0)
+                shortfall = max(0.0, est_total - tot_budget)
+                feasible = est_total <= tot_budget
+                scored_pool.append((0 if feasible else 1, shortfall, idx, dest))
+            except Exception:
+                scored_pool.append((1, float("inf"), idx, dest))
+        scored_pool.sort(key=lambda item: (item[0], item[1], item[2]))
+        ranked_pool = [item[3] for item in scored_pool]
+    else:
+        ranked_pool = pool
+
+    for dest in ranked_pool:
+        if dest.id not in seen_ids:
+            results.append(dest)
+            seen_ids.add(dest.id)
+        if len(results) >= max_results:
+            break
 
     return results[:max_results]
 
@@ -271,13 +326,15 @@ def _llm_explanation(
 ) -> str:
     desc_hint = f" Known details: {destination.description}." if destination.description else ""
     tags_hint = f" Highlights/tags: {destination.tags}." if destination.tags else ""
+    cat_hint = f" Category: {destination.category}." if getattr(destination, "category", None) else ""
     prompt = (
-        f"In two short sentences, explain why {destination.name}, "
-        f"{destination.country or 'India'}, fits a traveler whose style is "
+        f"In two short sentences, explain what {destination.name}, "
+        f"{destination.country or 'India'}, offers for a traveler whose style is "
         f"'{slots.get('travel_style') or 'unspecified'}', interests are "
         f"'{slots.get('interests') or 'unspecified'}', and budget is "
-        f"'{slots.get('budget') or 'unspecified'}'.{desc_hint}{tags_hint} "
-        "Use the destination's known characteristics and avoid inventing facts."
+        f"'{slots.get('budget') or 'unspecified'}'.{cat_hint}{desc_hint}{tags_hint} "
+        "Use ONLY the destination's known characteristics, avoid inventing facts, and do not claim "
+        "a style match if the destination's known category/tags do not support it."
     )
 
     try:
@@ -288,17 +345,26 @@ def _llm_explanation(
             max_tokens=150,
         )
         return result.strip() or (
-            f"{destination.name} suits your {slots.get('travel_style', 'travel')} preferences."
+            f"{destination.name} offers {destination.category or 'distinctive'} experiences."
         )
     except (LLMGatewayError, Exception):
         desc = (destination.description or "").strip()
         tags = (destination.tags or "").strip()
-        style = slots.get("travel_style") or "preferred"
+        cat = (getattr(destination, "category", None) or "").strip()
+        style = (slots.get("travel_style") or "preferred").strip()
+        combined_meta = f"{desc} {tags} {cat}".lower()
+        style_lower = style.lower()
+
+        is_adventure_req = any(w in style_lower for w in ("adventur", "thrill", "trek"))
+        has_adventure_feat = any(w in combined_meta for w in ("adventur", "trek", "rafting", "paragliding", "hill", "forest", "safari"))
+
+        if desc and (not is_adventure_req or has_adventure_feat):
+            return f"{destination.name} offers {desc.rstrip('.')}. It is well-suited for a {style} trip."
         if desc:
-            return f"{destination.name} offers {desc.rstrip('.')}. It is a great match for a {style} trip."
-        elif tags:
-            return f"{destination.name} is celebrated for its {tags}, making it well-suited for a {style} experience."
-        return f"{destination.name} in {destination.country or 'India'} offers distinctive cultural and outdoor attractions suited for a {style} journey."
+            return f"{destination.name} is known for its {cat or 'local'} character ({desc.rstrip('.')})."
+        if tags:
+            return f"{destination.name} is celebrated for its {tags}."
+        return f"{destination.name} in {destination.country or 'India'} offers distinctive local and cultural attractions."
 
 def _llm_travel_tips(
     destination_names: List[str],
@@ -418,29 +484,91 @@ def _filter_foreign_destination_highlights(
 
     return result
 
+def _resolve_verified_attractions(destination: Destination) -> List[Dict[str, Any]]:
+    """Retrieve verified attraction records for a destination from CSV datasets or geo lookup."""
+    dest_name = str(getattr(destination, "name", "") or "").strip()
+    csv_id = getattr(destination, "csv_destination_id", None)
+    attractions: List[Dict[str, Any]] = []
+
+    try:
+        from app.routes.destination_routes import _get_dest_attractions
+        if not csv_id and dest_name:
+            import csv
+            from pathlib import Path
+            for p in [
+                Path(__file__).resolve().parents[3] / "datasets" / "destinations.csv",
+                Path("datasets/destinations.csv"),
+            ]:
+                if p.exists() and p.is_file():
+                    with open(p, "r", encoding="utf-8") as f:
+                        for row in csv.DictReader(f):
+                            if (row.get("destination_name") or "").strip().casefold() == dest_name.casefold():
+                                csv_id = (row.get("destination_id") or "").strip().upper()
+                                break
+                    if csv_id:
+                        break
+        if csv_id:
+            attractions = _get_dest_attractions(csv_id) or []
+    except Exception:
+        attractions = []
+
+    if not attractions and dest_name:
+        try:
+            from app.services.route_optimizer import AttractionCoordinateResolver
+            resolver = AttractionCoordinateResolver.get_instance()
+            norm_city = dest_name.casefold()
+            alias_city = _CITY_ALIASES.get(norm_city)
+            city_keys = {norm_city}
+            if alias_city:
+                city_keys.add(alias_city)
+            city_matches = [
+                info for (c, _), info in resolver._by_city_and_name.items()
+                if c in city_keys or any(k in c for k in city_keys)
+            ]
+            city_matches.sort(key=lambda x: x.get("rating", 0.0), reverse=True)
+            attractions = city_matches
+        except Exception:
+            pass
+
+    if not attractions:
+        try:
+            lat = getattr(destination, "lat", None)
+            lon = getattr(destination, "lon", None)
+            if (lat is None or lon is None) and dest_name:
+                guessed = guess_coordinates(dest_name)
+                if guessed:
+                    lat, lon = guessed
+            if lat is not None and lon is not None:
+                attractions = get_nearby_attractions(lat, lon) or []
+        except Exception:
+            pass
+
+    return attractions
+
+
 def _day_wise_itinerary(
     destination: Destination,
     duration_days: int,
     highlights: List[str],
     day_activities: Optional[List[List[Dict[str, Any]]]] = None,
+    slots: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     duration_days = max(1, min(int(duration_days or 3), 30))
     destination_name = str(
         getattr(destination, "name", "") or "your destination"
     ).strip()
+    destination_state = str(getattr(destination, "state", "") or "").strip()
     destination_key = destination_name.casefold()
-
-    unrelated_place_markers = (
-        "tiruchirappalli", "tiruchirapalli", "trichy", "rock fort",
-        "railway museum", "new delhi", "bangalore", "bengaluru",
-        "jaipur", "gokarna", "pondicherry", "puducherry", "goa",
-    )
+    slots = slots or {}
+    food_pref = str(slots.get("food_pref") or "").strip()
+    transport_pref = str(slots.get("transport_pref") or "").strip()
+    travel_style = str(slots.get("travel_style") or "").strip()
 
     clean_highlights = _filter_foreign_destination_highlights(
-    destination_name,
-    highlights,
-    [],
-)
+        destination_name,
+        highlights,
+        [],
+    )
     curated_itineraries = {
         "bangalore": [
             (
@@ -619,34 +747,54 @@ def _day_wise_itinerary(
         for act in destination_itinerary:
             add_candidate(act)
 
-    # 2. Destination-grounded clean highlights
+    # 2. Verified attractions from CSV / geo lookup (prioritized for real local grounding)
+    verified_attractions = _resolve_verified_attractions(destination)
+    attraction_names: List[str] = []
+    for attr in verified_attractions:
+        name = (attr.get("name") or attr.get("attraction_name") or "").strip() if isinstance(attr, dict) else None
+        if name and not any(name.casefold() == existing.casefold() for existing in attraction_names):
+            attraction_names.append(name)
+            if not any(name.casefold() in c.casefold() for c in candidates):
+                cat = (attr.get("category") or "").strip()
+                cat_note = f" ({cat})" if cat else ""
+                add_candidate(
+                    f"Visit {name}{cat_note} in {destination_name} and verify local timings before departure."
+                )
+
+    # 3. Destination-grounded clean highlights
     for h in clean_highlights:
         add_candidate(h)
-
-    # 3. Structured attractions from geo lookup / curated fallback places
-    try:
-        lat = getattr(destination, "lat", None)
-        lon = getattr(destination, "lon", None)
-        if lat is None or lon is None:
-            guessed = guess_coordinates(destination_name)
-            if guessed:
-                lat, lon = guessed
-        if lat is not None and lon is not None:
-            attractions = get_nearby_attractions(lat, lon)
-            for attr in attractions:
-                name = attr.get("name") if isinstance(attr, dict) else None
-                if name and not any(name.casefold() in c.casefold() for c in candidates):
-                    add_candidate(
-                        f"Visit {name} and take time to explore the surrounding area at a relaxed pace."
-                    )
-    except Exception:
-        pass
 
     # 4. Verified fallback activities
     for fb in fallback_activities:
         add_candidate(fb)
 
+    meal_note = (
+        f"Enjoy a {food_pref.lower()} lunch at a locally recommended restaurant in {destination_name}."
+        if food_pref and food_pref.lower() not in ("no preference", "any", "none")
+        else f"Take a relaxed lunch break sampling regional cuisine in {destination_name}."
+    )
+    transport_note = (
+        f"Plan local transfers using {transport_pref.lower()} and confirm timings in advance."
+        if transport_pref and transport_pref.lower() not in ("no preference", "any", "none")
+        else f"Group nearby stops together to minimize local travel time in {destination_name}."
+    )
+    style_note = (
+        f" Pace the day for a {travel_style.lower()} experience."
+        if travel_style else ""
+    )
+
     days: List[Dict[str, Any]] = []
+
+    # Track used attraction indices so days get distinct, non-overlapping attractions
+    attraction_lookup = {}
+    for attr in verified_attractions:
+        if isinstance(attr, dict):
+            aname = (attr.get("name") or attr.get("attraction_name") or "").strip()
+            if aname:
+                attraction_lookup[aname.casefold()] = attr
+
+    attr_cursor = 0
 
     for index in range(duration_days):
         if day_activities and index < len(day_activities) and day_activities[index]:
@@ -654,21 +802,99 @@ def _day_wise_itinerary(
             route_meta = optimize_day_route(stops, destination_name=destination_name)
             activity_names = [s.get("name", "Attraction") for s in route_meta["ordered_stops"]]
             activity = ", ".join(activity_names)
+            morning_act = activity_names[0]
+            afternoon_act = activity_names[1] if len(activity_names) > 1 else f"Explore local surroundings near {morning_act}"
+            evening_act = activity_names[2] if len(activity_names) > 2 else f"Evening stroll and dinner in {destination_name}"
+        elif attraction_names and attr_cursor < len(attraction_names):
+            remaining_days = duration_days - index
+            remaining_attrs = len(attraction_names) - attr_cursor
+            if remaining_attrs >= remaining_days * 3:
+                per_day = 3
+            elif remaining_attrs >= remaining_days * 2:
+                per_day = 2
+            else:
+                per_day = 1
+            day_spots = attraction_names[attr_cursor : attr_cursor + per_day]
+            attr_cursor += per_day
+
+            primary_spot = day_spots[0]
+            primary_cat = (attraction_lookup.get(primary_spot.casefold(), {}).get("category") or "").strip()
+            cat_suffix = f" ({primary_cat})" if primary_cat else ""
+            morning_act = f"Visit {primary_spot}{cat_suffix} in {destination_name} during cooler morning hours (approx. 2.5–3 hrs; verify local timings)."
+
+            if len(day_spots) >= 2:
+                sec_spot = day_spots[1]
+                sec_cat = (attraction_lookup.get(sec_spot.casefold(), {}).get("category") or "").strip()
+                sec_suffix = f" ({sec_cat})" if sec_cat else ""
+                afternoon_act = f"Explore {sec_spot}{sec_suffix} and nearby local landmarks in {destination_name} (approx. 2–3 hrs)."
+            else:
+                afternoon_act = f"Explore local heritage quarters, craft markets, or scenic spots around {primary_spot} in {destination_name} (approx. 2–3 hrs)."
+
+            if len(day_spots) >= 3:
+                eve_spot = day_spots[2]
+                eve_cat = (attraction_lookup.get(eve_spot.casefold(), {}).get("category") or "").strip()
+                eve_suffix = f" ({eve_cat})" if eve_cat else ""
+                evening_act = f"Spend the evening at {eve_spot}{eve_suffix}, followed by local dining in {destination_name}."
+            else:
+                evening_act = (
+                    f"Unwind with an evening walk around {destination_name}"
+                    + (f" ({destination_state})" if destination_state else "")
+                    + " and enjoy regional cuisine."
+                )
+
+            activity = f"{morning_act} {meal_note} {afternoon_act} {evening_act}"
+            stops = []
+            for s_idx, sp in enumerate(day_spots):
+                info = attraction_lookup.get(sp.casefold(), {})
+                stop_entry: Dict[str, Any] = {"name": sp, "original_index": s_idx}
+                if info.get("lat") is not None and info.get("lon") is not None:
+                    stop_entry["lat"] = info["lat"]
+                    stop_entry["lon"] = info["lon"]
+                stops.append(stop_entry)
+            route_meta = optimize_day_route(stops, destination_name=destination_name)
         else:
-            if index < len(candidates):
+            if destination_itinerary and index < len(destination_itinerary):
+                activity = destination_itinerary[index]
+            elif index < len(candidates):
                 activity = candidates[index]
             elif candidates:
                 base = candidates[index % len(candidates)]
-                activity = f"Enjoy additional leisure and exploration: {base}"
+                activity = f"Enjoy additional leisure and exploration in {destination_name}: {base}"
             else:
                 activity = f"Explore {destination_name} at your own pace."
 
+            morning_act = activity
+            afternoon_act = f"Continue exploring verified local markets, viewpoints, or cultural spots in {destination_name} (approx. 2–3 hrs)."
+            evening_act = f"Relax in the evening and enjoy local cuisine in {destination_name}."
             stops = [{"name": activity, "original_index": 0}]
             route_meta = optimize_day_route(stops, destination_name=destination_name)
 
+        day_tip = f"{transport_note}{style_note}".strip()
         days.append({
             "day": index + 1,
+            "title": f"Day {index + 1} in {destination_name}",
             "summary": f"Day {index + 1} in {destination_name}: {activity}",
+            "morning": {
+                "time": "08:30 AM – 12:00 PM",
+                "duration": "3 hrs",
+                "activity": morning_act,
+            },
+            "lunch_break": {
+                "time": "12:30 PM – 01:30 PM",
+                "duration": "1 hr",
+                "suggestion": meal_note,
+            },
+            "afternoon": {
+                "time": "02:00 PM – 05:00 PM",
+                "duration": "3 hrs",
+                "activity": afternoon_act,
+            },
+            "evening": {
+                "time": "05:30 PM – 08:00 PM",
+                "duration": "2.5 hrs",
+                "activity": evening_act,
+            },
+            "travel_tip": day_tip,
             "activities": [s.get("name", activity) for s in route_meta["ordered_stops"]],
             "route": route_meta,
         })
@@ -797,7 +1023,12 @@ def regenerate_itinerary(
     ]).strip()
 
     try:
-        rag = query_knowledge_base(query, destination_name=destination.name)
+        rag = query_knowledge_base(
+            query,
+            destination_name=destination.name,
+            state=getattr(destination, "state", None),
+            destination_id=getattr(destination, "csv_destination_id", None) or str(destination.id),
+        )
     except Exception:
         rag = {}
 
@@ -805,6 +1036,9 @@ def regenerate_itinerary(
         rag,
         max_items=min(max(1, duration_days), 5),
         destination_name=destination.name,
+        state=getattr(destination, "state", "") or "",
+        destination_id=getattr(destination, "csv_destination_id", None) or str(destination.id),
+        db=db,
     )
     highlights = _filter_foreign_destination_highlights(
         destination.name,
@@ -812,7 +1046,7 @@ def regenerate_itinerary(
         [],
     )
 
-    return _day_wise_itinerary(destination, duration_days, highlights)
+    return _day_wise_itinerary(destination, duration_days, highlights, slots=slots)
 
 def generate_plan(
     db: Session,
@@ -833,7 +1067,12 @@ def generate_plan(
     rag_query = " ".join(part for part in query_parts if part).strip() or "travel"
 
     try:
-        rag = query_knowledge_base(rag_query, destination_name=primary.name if primary else None)
+        rag = query_knowledge_base(
+            rag_query,
+            destination_name=primary.name if primary else None,
+            state=getattr(primary, "state", None) if primary else None,
+            destination_id=(getattr(primary, "csv_destination_id", None) or str(primary.id)) if primary else None,
+        )
     except Exception:
         rag = {}
 
@@ -844,6 +1083,9 @@ def generate_plan(
             rag,
             max_items=min(duration_days, 5),
             destination_name=primary.name,
+            state=getattr(primary, "state", "") or "",
+            destination_id=getattr(primary, "csv_destination_id", None) or str(primary.id),
+            db=db,
         )
         highlights = _filter_foreign_destination_highlights(
             primary.name,
@@ -854,16 +1096,7 @@ def generate_plan(
     destination_blocks = []
 
     for destination in destinations:
-        lat = destination.lat
-        lon = destination.lon
-
-        if lat is None or lon is None:
-            try:
-                guessed = guess_coordinates(destination.name)
-                if guessed:
-                    lat, lon = guessed
-            except Exception:
-                lat, lon = None, None
+        lat, lon = resolve_and_persist_coordinates(db, destination)
 
         try:
             weather = (
@@ -880,6 +1113,24 @@ def generate_plan(
             if should_recommend_packages(slots, candidate_packages)
             else []
         )
+        dest_hotels = recommend_hotels(db, destination.id, slots)
+        dest_budget_est = allocate_budget(
+            db,
+            slots,
+            duration_days,
+            travelers,
+            destination_id=destination.id,
+        )
+        dest_total = float(dest_budget_est.get("estimated_total") or 0.0)
+        dest_target = float(dest_budget_est.get("total_budget") or 0.0)
+        dest_affordability = {
+            "estimated_total": round(dest_total),
+            "total_budget": round(dest_target),
+            "remaining_budget": round(dest_target - dest_total),
+            "shortfall": max(0, round(dest_total - dest_target)),
+            "feasible": dest_total <= dest_target,
+            "status": dest_budget_est.get("status"),
+        }
 
         from app.utils.image_resolver import resolve_destination_image
         thumb = destination.thumbnail_url
@@ -894,6 +1145,8 @@ def generate_plan(
             "name": destination.name,
             "country": destination.country or "India",
             "state": getattr(destination, "state", None),
+            "latitude": lat,
+            "longitude": lon,
             "category": getattr(destination, "category", None),
             "description": destination.description,
             "thumbnail_url": thumb,
@@ -901,25 +1154,26 @@ def generate_plan(
             "average_budget": getattr(destination, "average_budget", None),
             "ideal_duration": getattr(destination, "ideal_duration", None),
             "match_label": match_label,
+            "affordability": dest_affordability,
             "explanation": _llm_explanation(destination, slots),
             "weather": weather,
-            "recommended_hotels": recommend_hotels(db, destination.id, slots),
+            "recommended_hotels": dest_hotels,
             "recommended_packages": recommended_packages,
         })
 
     itinerary = (
-        _day_wise_itinerary(primary, duration_days, highlights)
+        _day_wise_itinerary(primary, duration_days, highlights, slots=slots)
         if primary else []
     )
 
     nearby_attractions = []
     if primary:
-        guessed = guess_coordinates(primary.name)
-
-        if guessed:
-            p_lat, p_lon = guessed
-        else:
-            p_lat, p_lon = primary.lat, primary.lon
+        p_lat = primary.lat
+        p_lon = primary.lon
+        if p_lat is None or p_lon is None:
+            guessed = guess_coordinates(primary.name)
+            if guessed:
+                p_lat, p_lon = guessed
 
         if p_lat is not None and p_lon is not None:
             try:
@@ -985,21 +1239,69 @@ def generate_plan(
         selected_package=(destination_blocks[0].get('selected_package') if destination_blocks else None),
     )
 
+    budget_feasibility_notice = None
+    if budget.get("status") == "Over Budget":
+        shortfall = abs(int(budget.get("remaining_budget") or 0))
+        min_est = int(budget.get("estimated_total") or 0)
+        feasible_alts = [
+            d.get("name") for d in destination_blocks[1:]
+            if (d.get("affordability") or {}).get("feasible")
+        ]
+        if feasible_alts:
+            budget_feasibility_notice = (
+                f"{primary.name if primary else 'Selected destination'} exceeds your ₹{int(budget.get('total_budget') or 0):,} budget by ₹{shortfall:,}. "
+                f"Affordable compatible alternative(s): {', '.join(feasible_alts)}."
+            )
+        else:
+            budget_feasibility_notice = (
+                f"No compatible destination fits within ₹{int(budget.get('total_budget') or 0):,} for {travelers} travelers over {duration_days} days "
+                f"(lowest estimated total is ₹{min_est:,}, shortfall ₹{shortfall:,}). "
+                "Consider reducing trip duration, reducing travelers, choosing shared/budget accommodation, or increasing the budget."
+            )
+        budget.setdefault("compatibility_warnings", []).append(budget_feasibility_notice)
+
     tips = _llm_travel_tips(
-        [item["name"] for item in destination_blocks] or ["your destination"],
+        [primary.name] if primary else ["your destination"],
         slots,
     )
-    total_itinerary_km = sum(
-        d.get("route", {}).get("total_distance_km", 0.0) for d in itinerary
-    )
+    available_day_dists = [
+        d.get("route", {}).get("total_distance_km")
+        for d in itinerary
+        if d.get("route", {}).get("distance_available")
+    ]
+    itinerary_dist_available = len(available_day_dists) > 0
+    total_itinerary_km = round(sum(float(x or 0.0) for x in available_day_dists), 2) if itinerary_dist_available else None
     itinerary_route_summary = {
-        "total_itinerary_distance_km": round(total_itinerary_km, 2),
+        "total_itinerary_distance_km": total_itinerary_km,
+        "distance_available": itinerary_dist_available,
+        "distance_type": "straight_line_haversine_estimate" if itinerary_dist_available else "unavailable",
+        "distance_display": (
+            f"~{total_itinerary_km:.2f} km (straight-line estimate across {len(available_day_dists)} mapped day(s))"
+            if itinerary_dist_available
+            else "Unavailable (insufficient verified stop coordinates)"
+        ),
         "distance_as_proxy": True,
         "algorithm": "Nearest-Neighbor with 2-opt local search (heuristic, not globally optimal)",
-        "notes": "Route optimization computed per day with destination and day isolation.",
+        "notes": "Haversine straight-line distance is a proxy only, not actual road network distance. Computed per day with destination and day isolation.",
     }
 
+    primary_block = destination_blocks[0] if destination_blocks else None
+    selected_destination = (
+        {
+            "destination_id": primary.id,
+            "csv_destination_id": getattr(primary, "csv_destination_id", None),
+            "destination_name": primary.name,
+            "state": getattr(primary, "state", None),
+            "country": primary.country or "India",
+            "latitude": primary_block.get("latitude") if primary_block else primary.lat,
+            "longitude": primary_block.get("longitude") if primary_block else primary.lon,
+            "category": getattr(primary, "category", None),
+        }
+        if primary else None
+    )
+
     return {
+        "selected_destination": selected_destination,
         "trip_overview": {
             "origin": slots.get("origin"),
             "budget": slots.get("budget"),
@@ -1008,10 +1310,13 @@ def generate_plan(
             "travel_style": slots.get("travel_style"),
             "interests": slots.get("interests"),
             "primary_destination": primary.name if primary else None,
+            "primary_destination_id": primary.id if primary else None,
+            "primary_state": getattr(primary, "state", None) if primary else None,
         },
         "destinations": destination_blocks,
         "day_wise_itinerary": itinerary,
         "budget": budget,
+        "budget_feasibility_notice": budget_feasibility_notice,
         "packing_list": packing_list,
         "nearby_attractions": nearby_attractions,
         "route": route,

@@ -13,7 +13,11 @@ def recommend_hotels(
     slots: Dict[str, Any],
     max_results: int = 3,
 ) -> List[Dict[str, Any]]:
-    tier = _budget_tier(slots.get("budget"))
+    tier = _budget_tier(
+        slots.get("budget"),
+        duration_days=slots.get("duration_days"),
+        travelers=slots.get("travelers"),
+    )
     accommodation_pref = (slots.get("accommodation_pref") or "").lower()
 
     q = db.query(Hotel).filter(Hotel.destination_id == destination_id)
@@ -36,14 +40,23 @@ def recommend_hotels(
 
     # Inventory-aware ranking: registered-partner listings (partner_id set)
     # are prioritized over platform-seeded placeholder inventory
-    # (partner_id is null), with star rating as the tiebreaker within each
-    # group. Generic/seeded hotels only surface when no partner inventory
-    # exists for this destination/tier.
-    results = sorted(
-        results,
-        key=lambda h: (h.partner_id is not None, h.star_rating or 0),
-        reverse=True,
-    )[:max_results]
+    # (partner_id is null). For low-budget searches, prefer lower nightly
+    # rates before star rating so the estimate stays realistic and affordable.
+    if tier == "low":
+        results = sorted(
+            results,
+            key=lambda h: (
+                h.price_per_night if h.price_per_night is not None else float("inf"),
+                0 if h.partner_id is not None else 1,
+                -(h.star_rating or 0),
+            ),
+        )[:max_results]
+    else:
+        results = sorted(
+            results,
+            key=lambda h: (h.partner_id is not None, h.star_rating or 0),
+            reverse=True,
+        )[:max_results]
 
     return [
         {

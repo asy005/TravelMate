@@ -123,6 +123,15 @@ def _is_useful_sentence(sentence: str) -> bool:
     if len(sentence) < 25 or len(sentence) > 240:
         return False
 
+    if not sentence[0].isupper() and not sentence[0].isdigit():
+        return False
+
+    if sentence[-1] not in ".!?":
+        return False
+
+    if "..." in sentence or ".." in sentence:
+        return False
+
     if not re.search(r"[a-zA-Z]{3,}", sentence):
         return False
 
@@ -137,6 +146,44 @@ def _is_useful_sentence(sentence: str) -> bool:
         return False
 
     return True
+
+
+def is_relevant_highlight(
+    sentence: str,
+    destination_name: str,
+    state: str = "",
+) -> bool:
+    """Verify a candidate highlight sentence is complete and relevant to the target destination."""
+    if not _is_useful_sentence(sentence):
+        return False
+
+    sent_lower = sentence.lower()
+    key = (destination_name or "").strip().lower()
+    state_key = (state or "").strip().lower()
+
+    island_volcano_markers = (
+        "volcano", "volcanic", "eruption", "lava", "magma",
+        "barren island", "andaman", "nicobar", "lakshadweep",
+    )
+    is_island_dest = any(
+        m in key for m in ("andaman", "nicobar", "lakshadweep", "havelock", "port blair", "island")
+    )
+    if not is_island_dest and any(m in sent_lower for m in island_volcano_markers):
+        return False
+
+    if not key:
+        return True
+
+    # Must mention destination or its state (word boundary) to be grounded
+    dest_pat = re.compile(rf"\b{re.escape(key)}\b", re.IGNORECASE)
+    if dest_pat.search(sentence):
+        return True
+    if state_key:
+        state_pat = re.compile(rf"\b{re.escape(state_key)}\b", re.IGNORECASE)
+        if state_pat.search(sentence):
+            return True
+
+    return False
 
 def extract_sentences(text: str, max_sentences: int = 3) -> List[str]:
     if not isinstance(text, str) or not text.strip():
@@ -280,6 +327,9 @@ def top_highlights_from_rag(
     rag_result: Dict,
     max_items: int = 3,
     destination_name: str = "",
+    state: str = "",
+    destination_id: Optional[str] = None,
+    db: Optional[Any] = None,
 ) -> List[str]:
     key = (destination_name or "").strip().lower()
     max_items = max(0, min(int(max_items), 10))
@@ -290,6 +340,17 @@ def top_highlights_from_rag(
     # 1. Curated destination activities take priority for precision
     if key in DESTINATION_ACTIVITIES:
         return DESTINATION_ACTIVITIES[key][:max_items]
+
+    # 2. Verified attraction records from datasets / DB
+    if destination_name:
+        verified = get_destination_highlights(
+            destination_name=destination_name,
+            destination_id=destination_id,
+            max_items=max_items,
+            db=db,
+        )
+        if verified:
+            return verified[:max_items]
 
     rag_result = rag_result or {}
     snippets = rag_result.get("snippets") or []
@@ -308,6 +369,8 @@ def top_highlights_from_rag(
             text = getattr(snippet, "page_content", "")
 
         for sentence in extract_sentences(text, max_sentences=2):
+            if key and not is_relevant_highlight(sentence, destination_name, state=state):
+                continue
             if should_filter_foreign:
                 sent_lower = sentence.lower()
                 if any(fp in sent_lower for fp in foreign_places):
@@ -334,6 +397,8 @@ def top_highlights_from_rag(
 
     context = rag_result.get("context", "")
     for sentence in extract_sentences(context, max_sentences=max_items):
+        if key and not is_relevant_highlight(sentence, destination_name, state=state):
+            continue
         if should_filter_foreign:
             sent_lower = sentence.lower()
             if any(fp in sent_lower for fp in foreign_places):

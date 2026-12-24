@@ -1047,6 +1047,9 @@ export interface ConvertedBudgetResponse {
   total_budget: number;
   estimated_total: number;
   remaining_budget: number;
+  potential_savings?: number;
+  savings_pct?: number;
+  budget_utilization_pct?: number;
   cost_per_traveler: number;
   cost_per_day: number;
   breakdown: Record<string, number>;
@@ -1054,6 +1057,7 @@ export interface ConvertedBudgetResponse {
     total_budget: number;
     estimated_total: number;
     remaining_budget: number;
+    potential_savings?: number;
     cost_per_traveler: number;
     cost_per_day: number;
     breakdown: Record<string, number>;
@@ -1062,6 +1066,7 @@ export interface ConvertedBudgetResponse {
   converted_total_budget?: number;
   converted_estimated_total?: number;
   converted_remaining_budget?: number;
+  converted_potential_savings?: number;
   converted_cost_per_traveler?: number;
   converted_cost_per_day?: number;
   status: string;

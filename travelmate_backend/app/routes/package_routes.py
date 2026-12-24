@@ -31,9 +31,15 @@ def _serialize_package(pkg: Package, db: Session):
         "description": clean_display_name(pkg.description),
         "category": pkg.category,
         "duration_days": pkg.duration_days,
+        "nights": (
+            getattr(pkg, "nights", None)
+            if getattr(pkg, "nights", None) is not None
+            else (max(0, int(pkg.duration_days) - 1) if pkg.duration_days is not None else None)
+        ),
         "capacity": pkg.capacity,
         "price_tier": pkg.price_tier,
         "price_per_package": pkg.price_per_package,
+        "pricing_basis": getattr(pkg, "pricing_basis", None),
         "rating": pkg.rating,
         "amenities": (pkg.amenities or "").split(",") if pkg.amenities else [],
         "thumbnail_url": pkg.thumbnail_url,

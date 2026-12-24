@@ -188,6 +188,7 @@ class TestCurrencyService:
             assert converted["converted_total_budget"] == 360.0  # 30000 * 0.012
             assert converted["converted_estimated_total"] == 354.0  # 29500 * 0.012
             assert converted["converted_remaining_budget"] == 6.0  # 500 * 0.012
+            assert converted["converted_potential_savings"] == 6.0  # 500 * 0.012
             assert converted["converted_breakdown"]["hotel"] == 144.0  # 12000 * 0.012
 
             # Original INR numbers must be strictly preserved
@@ -223,6 +224,23 @@ class TestAdvancedBudgetOptimization:
         assert alloc["misc"] >= floors["misc"]
         # Misc is capped to avoid artificial inflation
         assert alloc["misc"] <= max(floors["misc"], 0.20 * available) + 5
+
+    def test_scipy_linprog_savings_oriented_with_targets(self):
+        available = 18000.0
+        weights = {"transport": 0.25, "food": 0.35, "activities": 0.25, "misc": 0.15}
+        floors = {"transport": 2500.0, "food": 4000.0, "activities": 2000.0, "misc": 1500.0}
+        targets = {"transport": 2500.0, "food": 4400.0, "activities": 2000.0, "misc": 1500.0}
+
+        alloc = solve_flexible_budget_lp(available, weights, floors, targets=targets)
+        assert alloc is not None
+        assert sum(alloc.values()) == 10400
+        assert sum(alloc.values()) < available
+        for cat in floors:
+            assert alloc[cat] >= floors[cat]
+
+        fb_alloc = solve_flexible_budget_analytical(available, weights, floors, targets=targets)
+        assert sum(fb_alloc.values()) == 10400
+        assert sum(fb_alloc.values()) < available
 
     def test_analytical_fallback_logic(self):
         available = 8500.0

@@ -108,10 +108,13 @@ class AttractionCoordinateResolver:
             self._loaded = True
             return
 
-        # 1. Load attractions.csv
+        # 1. Load attractions.csv (rejecting clear coordinate outliers > 60 km from city median)
         att_path = datasets_dir / "attractions.csv"
         if att_path.is_file():
             try:
+                import statistics
+                raw_infos: List[Dict[str, Any]] = []
+                city_coords: Dict[str, List[Tuple[float, float]]] = {}
                 with open(att_path, mode="r", encoding="utf-8") as f:
                     reader = csv.DictReader(f)
                     for row in reader:
@@ -138,13 +141,25 @@ class AttractionCoordinateResolver:
                             "lon": lon,
                             "rating": float(row.get("rating", 0.0) or 0.0),
                         }
+                        raw_infos.append(info)
+                        city_coords.setdefault(city.casefold(), []).append((lat, lon))
 
-                        norm_name = name.casefold()
-                        norm_city = city.casefold()
+                city_medians = {
+                    c: (statistics.median(p[0] for p in pts), statistics.median(p[1] for p in pts))
+                    for c, pts in city_coords.items()
+                    if len(pts) >= 3
+                }
 
-                        self._by_city_and_name[(norm_city, norm_name)] = info
-                        if norm_name not in self._by_name:
-                            self._by_name[norm_name] = info
+                for info in raw_infos:
+                    norm_name = info["name"].casefold()
+                    norm_city = info["city"].casefold()
+                    if norm_city in city_medians:
+                        dist_from_med = haversine_distance((info["lat"], info["lon"]), city_medians[norm_city])
+                        if dist_from_med is not None and dist_from_med > 60.0:
+                            continue
+                    self._by_city_and_name[(norm_city, norm_name)] = info
+                    if norm_name not in self._by_name:
+                        self._by_name[norm_name] = info
             except Exception as exc:
                 print(f"[RouteOptimizer] Warning: Could not read attractions dataset: {exc}")
 
@@ -393,11 +408,14 @@ def optimize_day_route(
         return {
             "ordered_stops": [],
             "total_distance_km": 0.0,
+            "distance_available": False,
+            "distance_type": "unavailable",
+            "distance_display": "Unavailable (no stops)",
             "legs": [],
             "algorithm": "Nearest-Neighbor with 2-opt local search (heuristic, not globally optimal)",
             "is_globally_optimal": False,
             "distance_as_proxy": True,
-            "proxy_notes": "Haversine distance is used as a proxy for travel cost; road network travel times are not claimed.",
+            "proxy_notes": "Haversine distance is used as a straight-line proxy for travel cost; road network travel times are not claimed.",
             "unmapped_stops_count": 0,
         }
 
@@ -567,16 +585,26 @@ def _build_route_result(
         })
 
     unmapped = sum(1 for s in stops if not s.get("has_coordinates"))
+    mapped_count = len(stops) - unmapped
+    distance_available = mapped_count >= 2 and any(leg["has_coordinates"] for leg in legs)
+    rounded_dist = round(total_distance_km, 2) if (distance_available and total_distance_km is not None) else 0.0
 
     return {
         "ordered_stops": stops,
-        "total_distance_km": round(total_distance_km, 2) if total_distance_km is not None else 0.0,
+        "total_distance_km": rounded_dist,
+        "distance_available": distance_available,
+        "distance_type": "straight_line_haversine_estimate" if distance_available else "unavailable",
+        "distance_display": (
+            f"~{rounded_dist:.2f} km (straight-line estimate)"
+            if distance_available
+            else "Unavailable (insufficient verified stop coordinates)"
+        ),
         "legs": legs,
         "return_to_start": return_to_start,
         "algorithm": "Nearest-Neighbor with 2-opt local search (heuristic, not globally optimal)",
         "is_globally_optimal": False,
         "distance_as_proxy": True,
-        "proxy_notes": "Haversine distance is used as a proxy for travel cost; road network travel times are not claimed.",
+        "proxy_notes": "Haversine straight-line distance is a proxy only, not actual road network distance or travel time.",
         "unmapped_stops_count": unmapped,
     }
 

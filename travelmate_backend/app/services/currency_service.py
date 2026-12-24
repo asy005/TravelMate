@@ -320,10 +320,15 @@ def convert_budget_data(budget: Dict[str, Any], target_currency: str) -> Dict[st
     symbol = SUPPORTED_CURRENCIES[target_currency]["symbol"]
 
     # Preserve original INR numbers in a distinct nested structure for unambiguous access
+    orig_potential_savings = budget.get("potential_savings")
+    if orig_potential_savings is None:
+        orig_potential_savings = max(0, float(budget.get("remaining_budget", 0) or 0))
+
     result["original_inr"] = {
         "total_budget": budget.get("total_budget", 0),
         "estimated_total": budget.get("estimated_total", 0),
         "remaining_budget": budget.get("remaining_budget", 0),
+        "potential_savings": orig_potential_savings,
         "cost_per_traveler": budget.get("cost_per_traveler", 0),
         "cost_per_day": budget.get("cost_per_day", 0),
         "breakdown": dict(budget.get("breakdown") or {}),
@@ -349,6 +354,7 @@ def convert_budget_data(budget: Dict[str, Any], target_currency: str) -> Dict[st
     result["converted_total_budget"] = round(float(budget.get("total_budget", 0)) * rate, 2)
     result["converted_estimated_total"] = round(float(budget.get("estimated_total", 0)) * rate, 2)
     result["converted_remaining_budget"] = round(float(budget.get("remaining_budget", 0)) * rate, 2)
+    result["converted_potential_savings"] = round(float(orig_potential_savings) * rate, 2)
     result["converted_cost_per_traveler"] = round(float(budget.get("cost_per_traveler", 0)) * rate, 2)
     result["converted_cost_per_day"] = round(float(budget.get("cost_per_day", 0)) * rate, 2)
 

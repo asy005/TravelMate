@@ -7,6 +7,11 @@ import { Separator } from "@/components/ui/separator";
 import { Checkbox } from "@/components/ui/checkbox";
 import { convertBudgetData, saveTrip } from "@/lib/api";
 import {
+  DashboardRoutePlanner,
+  DashboardRouteState,
+  createEmptyRouteState,
+} from "@/components/DashboardRoutePlanner";
+import {
   Tabs,
   TabsContent,
   TabsList,
@@ -17,7 +22,6 @@ import {
   Cloud,
   Backpack,
   Wallet,
-  Route as RouteIcon,
   Lightbulb,
   Star,
   CheckCircle2,
@@ -31,6 +35,7 @@ import {
   Bookmark,
   BookmarkCheck,
   Check,
+  PiggyBank,
 } from "lucide-react";
 
 interface TripDashboardProps {
@@ -55,21 +60,52 @@ export const TripDashboard = ({ plan, sessionId }: TripDashboardProps) => {
 
   const overview = plan.trip_overview || {};
   const destinations = plan.destinations || [];
+  const canonicalSelected = plan.selected_destination || null;
+  const primaryDest =
+    (canonicalSelected
+      ? destinations.find(
+          (d: any) =>
+            (canonicalSelected.destination_id && d.id === canonicalSelected.destination_id) ||
+            (canonicalSelected.destination_name &&
+              String(d.name || "").toLowerCase() === String(canonicalSelected.destination_name).toLowerCase())
+        )
+      : null) || destinations[0];
+  const selectedDestName =
+    canonicalSelected?.destination_name || overview.primary_destination || primaryDest?.name;
+  const routeDestKey = `${primaryDest?.id ?? ""}|${selectedDestName ?? ""}|${primaryDest?.state ?? ""}`;
+  const [routeState, setRouteState] = useState<DashboardRouteState>(() =>
+    createEmptyRouteState(routeDestKey, overview.origin || "")
+  );
+  const effectiveRouteState =
+    routeState.destinationKey === routeDestKey
+      ? routeState
+      : createEmptyRouteState(routeDestKey, overview.origin || "");
   const itinerary = plan.day_wise_itinerary || [];
   const budget = plan.budget;
 
+  // Refresh dashboard route planner state whenever the selected destination changes
   useEffect(() => {
+    setRouteState((prev) =>
+      prev.destinationKey === routeDestKey
+        ? prev
+        : createEmptyRouteState(routeDestKey, overview.origin || "")
+    );
+  }, [routeDestKey, overview.origin]);
+
+  useEffect(() => {
+    setCheckedItems({});
     try {
       const saved: any[] = JSON.parse(localStorage.getItem("travelmate_saved_trips") || "[]");
-      const currentDest = overview.primary_destination || destinations[0]?.name;
       const exists = saved.some(
         (t) =>
-          (sessionId && t.session_id === sessionId) ||
-          (currentDest && (t.destination === currentDest || t.destination_name === currentDest))
+          (sessionId && t.session_id === sessionId && (!selectedDestName || t.destination === selectedDestName || t.destination_name === selectedDestName)) ||
+          (selectedDestName && (t.destination === selectedDestName || t.destination_name === selectedDestName))
       );
-      if (exists) setIsSaved(true);
-    } catch {}
-  }, [sessionId, overview.primary_destination, destinations]);
+      setIsSaved(exists);
+    } catch {
+      setIsSaved(false);
+    }
+  }, [sessionId, selectedDestName, primaryDest?.id]);
 
   const handleSaveTrip = async () => {
     setIsSaving(true);
@@ -159,11 +195,10 @@ export const TripDashboard = ({ plan, sessionId }: TripDashboardProps) => {
   const tips: string[] = plan.travel_tips || [];
   const route = plan.route;
 
-  const primaryDest = destinations[0];
-  const selectedHotel = destinations.find((d: any) => d.selected_hotel)?.selected_hotel;
-  const selectedHotelDestId = destinations.find((d: any) => d.selected_hotel)?.id;
-  const selectedPackage = destinations.find((d: any) => d.selected_package)?.selected_package;
-  const selectedPackageDestId = destinations.find((d: any) => d.selected_package)?.id;
+  const selectedHotel = primaryDest?.selected_hotel || null;
+  const selectedHotelDestId = primaryDest?.selected_hotel ? primaryDest.id : undefined;
+  const selectedPackage = primaryDest?.selected_package || null;
+  const selectedPackageDestId = primaryDest?.selected_package ? primaryDest.id : undefined;
 
   const goToHotel = (hotelId: number, destinationId: number) => {
     const params = new URLSearchParams();
@@ -456,15 +491,54 @@ export const TripDashboard = ({ plan, sessionId }: TripDashboardProps) => {
           {/* Itinerary */}
           <TabsContent value="itinerary" className="animate-fade-up">
             {itinerary.length > 0 ? (
-              <div className="space-y-2">
+              <div className="space-y-3">
                 {itinerary.map((day: any, i: number) => (
                   <div
                     key={day.day}
                     style={{ animationDelay: `${i * SECTION_STAGGER_MS}ms` }}
-                    className="flex gap-3 items-start bg-muted/40 rounded-xl p-3 border border-white/10 animate-fade-up"
+                    className="flex flex-col gap-2 bg-muted/40 rounded-xl p-3.5 border border-white/10 animate-fade-up"
                   >
-                    <Badge className="shrink-0">Day {day.day}</Badge>
-                    <p className="text-sm">{day.summary}</p>
+                    <div className="flex items-center gap-2.5">
+                      <Badge className="shrink-0">Day {day.day}</Badge>
+                      <span className="text-sm font-semibold">
+                        {day.title || `Day ${day.day} in ${selectedDestName || "your destination"}`}
+                      </span>
+                    </div>
+                    {day.morning || day.afternoon || day.evening ? (
+                      <div className="grid sm:grid-cols-2 gap-2 text-xs text-muted-foreground pl-1">
+                        {day.morning && (
+                          <div className="bg-background/50 rounded-lg p-2 border border-white/5">
+                            <span className="font-semibold text-foreground">Morning ({day.morning.time || "08:30 AM – 12:00 PM"}): </span>
+                            <span>{day.morning.activity}</span>
+                          </div>
+                        )}
+                        {day.lunch_break && (
+                          <div className="bg-background/50 rounded-lg p-2 border border-white/5">
+                            <span className="font-semibold text-foreground">Lunch ({day.lunch_break.time || "12:30 PM – 01:30 PM"}): </span>
+                            <span>{day.lunch_break.suggestion}</span>
+                          </div>
+                        )}
+                        {day.afternoon && (
+                          <div className="bg-background/50 rounded-lg p-2 border border-white/5">
+                            <span className="font-semibold text-foreground">Afternoon ({day.afternoon.time || "02:00 PM – 05:00 PM"}): </span>
+                            <span>{day.afternoon.activity}</span>
+                          </div>
+                        )}
+                        {day.evening && (
+                          <div className="bg-background/50 rounded-lg p-2 border border-white/5">
+                            <span className="font-semibold text-foreground">Evening ({day.evening.time || "05:30 PM – 08:00 PM"}): </span>
+                            <span>{day.evening.activity}</span>
+                          </div>
+                        )}
+                        {day.travel_tip && (
+                          <div className="sm:col-span-2 text-[11px] text-primary/90 pt-0.5">
+                            Tip: {day.travel_tip}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-sm">{day.summary}</p>
+                    )}
                   </div>
                 ))}
               </div>
@@ -666,12 +740,45 @@ export const TripDashboard = ({ plan, sessionId }: TripDashboardProps) => {
                       : "bg-green-500/10 text-green-700 dark:text-green-400"
                   }`}
                 >
-                  <span>{budget.remaining_budget < 0 ? "Over by" : "Remaining budget"}</span>
+                  <div className="flex items-center gap-2">
+                    {budget.remaining_budget > 0 && (
+                      <PiggyBank className="h-4 w-4 shrink-0" />
+                    )}
+                    <div>
+                      <span className="font-medium">
+                        {budget.remaining_budget < 0
+                          ? "Over by"
+                          : budget.remaining_budget > 0
+                          ? "Potential savings"
+                          : "Remaining budget"}
+                      </span>
+                      {budget.remaining_budget > 0 && Number(budget.total_budget) > 0 && (
+                        <p className="text-[11px] opacity-80">
+                          {typeof budget.savings_pct === "number"
+                            ? `${budget.savings_pct}% under your spending limit`
+                            : `${Math.round((Number(budget.remaining_budget) / Number(budget.total_budget)) * 1000) / 10}% under your spending limit`}
+                        </p>
+                      )}
+                    </div>
+                  </div>
                   <div className="text-right">
                     <span className="font-semibold">
                       {convertedBudget && selectedCurrency !== "INR"
-                        ? `${convertedBudget.currency_symbol}${Math.abs(Number(convertedBudget.converted_remaining_budget)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                        : `₹${Math.abs(Number(budget.remaining_budget)).toLocaleString()}`}
+                        ? `${convertedBudget.currency_symbol}${Math.abs(
+                            Number(
+                              budget.remaining_budget > 0
+                                ? convertedBudget.converted_potential_savings ??
+                                    convertedBudget.converted_remaining_budget
+                                : convertedBudget.converted_remaining_budget
+                            )
+                          ).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                        : `₹${Math.abs(
+                            Number(
+                              budget.remaining_budget > 0
+                                ? budget.potential_savings ?? budget.remaining_budget
+                                : budget.remaining_budget
+                            )
+                          ).toLocaleString()}`}
                     </span>
                     {convertedBudget && selectedCurrency !== "INR" && (
                       <span className="text-xs ml-1.5 opacity-80">
@@ -680,6 +787,17 @@ export const TripDashboard = ({ plan, sessionId }: TripDashboardProps) => {
                     )}
                   </div>
                 </div>
+
+                {Array.isArray(budget.compatibility_warnings) && budget.compatibility_warnings.length > 0 && (
+                  <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 mt-4 text-xs text-amber-700 dark:text-amber-300 space-y-1">
+                    {budget.compatibility_warnings.map((w: string, idx: number) => (
+                      <p key={idx} className="flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{w}</span>
+                      </p>
+                    ))}
+                  </div>
+                )}
 
                 {/* Planning Disclaimer */}
                 <p className="text-xs text-muted-foreground/80 mt-4 italic border-t pt-2 border-border/40">
@@ -716,27 +834,22 @@ export const TripDashboard = ({ plan, sessionId }: TripDashboardProps) => {
 
           {/* Weather */}
           <TabsContent value="weather" className="animate-fade-up">
-            {destinations.some((d: any) => d.weather) ? (
-              <div className="grid sm:grid-cols-2 gap-3">
-                {destinations.map((dest: any) =>
-                  dest.weather ? (
-                    <div
-                      key={dest.id}
-                      className="flex items-center justify-between bg-muted/40 rounded-xl p-3 border border-white/10"
-                    >
-                      <div className="flex items-center gap-2">
-                        <Cloud className="h-4 w-4 text-sky" />
-                        <span className="text-sm font-medium">{dest.name}</span>
-                      </div>
-                      <span className="text-sm text-muted-foreground">
-                        {dest.weather.description}, {Math.round(dest.weather.temp)}°C
-                      </span>
-                    </div>
-                  ) : null
-                )}
+            {primaryDest?.weather ? (
+              <div className="flex items-center justify-between bg-muted/40 rounded-xl p-4 border border-white/10">
+                <div className="flex items-center gap-2">
+                  <Cloud className="h-4 w-4 text-sky" />
+                  <span className="text-sm font-medium">
+                    {primaryDest.name}{primaryDest.state ? `, ${primaryDest.state}` : ""}
+                  </span>
+                </div>
+                <span className="text-sm text-muted-foreground">
+                  {primaryDest.weather.description}, {Math.round(primaryDest.weather.temp)}°C
+                </span>
               </div>
             ) : (
-              <p className="text-sm text-muted-foreground">Weather data isn't available right now.</p>
+              <p className="text-sm text-muted-foreground">
+                Weather data for {selectedDestName || "this destination"} is currently unavailable.
+              </p>
             )}
           </TabsContent>
 
@@ -797,18 +910,32 @@ export const TripDashboard = ({ plan, sessionId }: TripDashboardProps) => {
 
           {/* Route */}
           <TabsContent value="route" className="animate-fade-up">
-            {route ? (
-              <div className="flex items-center gap-2 bg-muted/40 rounded-xl p-4 border border-white/10">
-                <RouteIcon className="h-5 w-5 text-coral" />
-                <p className="text-sm">
-                  Approx. {route.distance_km} km, {route.eta_hours} hours by road.
-                </p>
-              </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                Add a starting location to see a route estimate.
-              </p>
-            )}
+            <DashboardRoutePlanner
+              key={routeDestKey}
+              destinationKey={routeDestKey}
+              destinationId={canonicalSelected?.destination_id ?? primaryDest?.id ?? null}
+              destinationName={selectedDestName || "Destination"}
+              destinationState={canonicalSelected?.state ?? primaryDest?.state ?? null}
+              destinationCountry={canonicalSelected?.country ?? primaryDest?.country ?? "India"}
+              destinationLat={
+                canonicalSelected?.lat ??
+                canonicalSelected?.latitude ??
+                primaryDest?.lat ??
+                primaryDest?.latitude ??
+                null
+              }
+              destinationLon={
+                canonicalSelected?.lon ??
+                canonicalSelected?.longitude ??
+                primaryDest?.lon ??
+                primaryDest?.longitude ??
+                null
+              }
+              initialAttractions={primaryDest?.attractions || []}
+              fallbackRoute={route}
+              routeState={effectiveRouteState}
+              onRouteStateChange={setRouteState}
+            />
           </TabsContent>
         </Tabs>
       </Card>
